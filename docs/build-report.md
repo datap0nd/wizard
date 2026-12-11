@@ -3,7 +3,35 @@
 The single running record the plan asks for: what is implemented, actual test output, operating mode and open
 decisions. Update it with every change that alters behaviour.
 
-## 2026-12-11 (latest) — Sign in with ChatGPT and with Claude; each person chooses their model
+## 2026-12-11 (latest) — Claude through the person's own Claude Code; ChatGPT's models from the account
+
+After the first live trial (ChatGPT signed in; the Claude Console sign-in was refused; the company has a Claude
+Enterprise plan and no API usage; ChatGPT showed a built-in model list instead of the account's)
+([decision](decisions/2026-12-11-claude-code-and-account-models.md)).
+
+- **New runtime `claude-code`** (`wizard_agent/claude_code.py`): Wizard starts the person's own installed, signed-in,
+  unmodified Claude Code headless for each question, with Wizard's instructions, none of Claude Code's own tools, and
+  Wizard's read-only tools through the MCP server (`wizard_mcp_shim.py --scope all`: every tool, each call still
+  checked inside the tool). Wizard keeps no Claude sign-in. Offered only to the person at their own PC. Anthropic does
+  not let another app take a Claude plan sign-in, which is why this is not a "Sign in with Claude" button.
+- **Removed**: the Claude Console sign-in (`claude_oauth.py`, `POST /api/v1/account/claude/link` and
+  `.../link/complete`, `WIZARD_CLAUDE_OAUTH_CLIENT_ID`). The Anthropic API key stays, now named **Claude API**.
+- **ChatGPT models are the account's**: read from OpenAI as Codex CLI reads them (`ChatGPTRuntime.catalog`), kept in
+  the person's folder for ten minutes, removed on sign-out; `models_source` says whether the list is the account's or
+  the built-in one. The built-in list and default are now the current ones (`gpt-6.2-sol` first).
+- **A model id can be typed** for every provider but Gemini (Model → "Other model…").
+- **API**: models are `{id, name}`; `GET /api/v1/account/models?fresh=true` asks the providers again (the page's
+  "Check again"); providers carry `custom`, `installed` (Claude Code) and `models_source` (ChatGPT). New failure code
+  `claude_code_signin_required`.
+- **Settings** (developer mode, Gemini model section): `WIZARD_CLAUDE_CODE` (path, when it is not found by itself),
+  `WIZARD_CLAUDE_CODE_MODELS`; `WIZARD_MODEL_PROVIDERS` now defaults to `gemini,chatgpt,claude-code,claude`.
+- **Tests**: a new verify layer `claude-code` runs the real Claude Code (pinned 2.1.345 in CI, in `.tools/`) against
+  a scripted model on a loopback port with a dummy key; without the program it reports BLOCKED.
+- **Not verified live**: no answer under a real Claude plan sign-in (the build environment has none to use), and the
+  ChatGPT model-list call is taken from the Codex source and was not made against OpenAI. Whether Anthropic's terms
+  cover an in-house tool starting the person's own Claude Code is for the company to confirm with Anthropic.
+
+## 2026-12-11 — Sign in with ChatGPT and with Claude; each person chooses their model
 
 The owner: "Need to be able to sign in with chatgpt and claude. Please do it." and "allow people to select what model
 to use." ([decision](decisions/2026-12-11-chatgpt-and-claude-sign-ins.md)).

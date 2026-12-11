@@ -56,6 +56,7 @@ testpaths = ["tests"]
 pythonpath = ["services/api", "services/agent", "services/connectors", "services/checks", "services/documents", "."]
 markers = [
   "gemini_cli: runs the real Gemini CLI with fake model responses (needs WIZARD_GEMINI_CLI_JS or .tools)",
+  "claude_code: runs the real Claude Code against a scripted local model with a dummy key (needs it installed)",
   "live: needs live corporate sources or a signed-in Gemini account; reported as BLOCKED when not configured",
   "postgres: needs a PostgreSQL test server (WIZARD_TEST_PG_*; CI runs one); reported as BLOCKED when not configured",
   "browser: drives a real Chromium or Chrome against a simulated portal (WIZARD_TEST_BROWSER or Playwright's cache); BLOCKED without one",

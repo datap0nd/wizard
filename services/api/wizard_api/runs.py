@@ -72,7 +72,8 @@ TASK_WRITES = ("wizard_kb_save_notes", "wizard_kb_note_source", "wizard_task_fil
 # In a task these read what the task itself changes (the files left, a note it saved), so the same call can answer anew.
 TASK_REREADS = frozenset({"wizard_task_files", "wizard_kb_note_source", "wizard_browse_knowledge"})
 # Why a run could not run at all: a task's rounds stop at once instead of trying the next round.
-CANNOT_RUN = ("gemini_signin_required", "chatgpt_signin_required", "claude_signin_required", "runtime_unavailable",
+CANNOT_RUN = ("gemini_signin_required", "chatgpt_signin_required", "claude_signin_required",
+              "claude_code_signin_required", "runtime_unavailable",
               "model_quota", "model_permission_denied", "gemini_project_unresolved")
 # A new chat's name from Gemini (owner, 30 Oct 2026): asked beside the first answer; the answer waits at most this long
 # for it before it is shown finished, so the chat list it refreshes already has the name.

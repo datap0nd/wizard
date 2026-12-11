@@ -1,4 +1,5 @@
-"""MCP stdio server that exposes one scope of Wizard tools (asap, gscm, nerp or wizard) to a Gemini CLI process.
+"""MCP stdio server that exposes one scope of Wizard tools (asap, gscm, nerp or wizard) to a Gemini CLI process, or
+all of them under their full names (--scope all) to a Claude Code process.
 
 The shim holds no data and no rights. It forwards tools/list and tools/call to the Wizard backend's loopback-only
 internal API with a run token that the backend issued for exactly one user and one run; the backend validates arguments,
@@ -19,11 +20,13 @@ import httpx
 
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_VERSION = "0.1.0"
+ALL = "all"
 
 
 class Shim:
     def __init__(self, scope: str, base_url: str, token: str, client: httpx.Client | None = None):
         self.scope = scope
+        self.everything = scope == ALL  # one server for every tool, each under Wizard's own name
         self.client = client or httpx.Client(base_url=base_url, timeout=180.0, trust_env=False,
                                              headers={"Authorization": f"Bearer {token}"})
 
@@ -31,10 +34,10 @@ class Shim:
         """Gemini CLI exposes MCP tools as <server>_<tool>; serving 'run_report' from server 'nerp' makes the model see
         exactly Wizard's own name, nerp_run_report."""
         prefix = f"{self.scope}_"
-        return name[len(prefix):] if name.startswith(prefix) else name
+        return name[len(prefix):] if name.startswith(prefix) and not self.everything else name
 
     def wizard_name(self, name: str) -> str:
-        return name if name.startswith(f"{self.scope}_") else f"{self.scope}_{name}"
+        return name if self.everything or name.startswith(f"{self.scope}_") else f"{self.scope}_{name}"
 
     def handle(self, message: dict[str, Any]) -> dict[str, Any] | None:
         method = message.get("method")
@@ -54,7 +57,7 @@ class Shim:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                response = self.client.get("/internal/v1/tools", params={"scope": self.scope})
+                response = self.client.get("/internal/v1/tools", params={} if self.everything else {"scope": self.scope})
                 response.raise_for_status()
                 result = {"tools": [{**tool, "name": self.local_name(tool["name"])} for tool in response.json()["tools"]]}
             elif method == "tools/call":
@@ -63,7 +66,8 @@ class Shim:
                 if not isinstance(name, str):
                     return _error(msg_id, -32602, "tools/call needs a tool name")
                 response = self.client.post(f"/internal/v1/tools/{self.wizard_name(name)}",
-                                            json={"arguments": params.get("arguments") or {}, "scope": self.scope})
+                                            json={"arguments": params.get("arguments") or {},
+                                                  "scope": None if self.everything else self.scope})
                 if response.status_code in (401, 403, 409):
                     result = _tool_text("This run is no longer authorised to use Wizard tools.", error=True)
                 else:

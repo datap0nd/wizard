@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-RuntimeKind = Literal["gemini-cli", "code-assist", "replay", "chatgpt", "claude"]
+RuntimeKind = Literal["gemini-cli", "code-assist", "replay", "chatgpt", "claude", "claude-code"]
 
 
 class AgentFailure(Exception):

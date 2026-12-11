@@ -115,11 +115,21 @@ FIELDS = [
           "answers, low is faster. Model default sends no setting.", "high", ("high", "low", "none"),
           ("High", "Low", "Model default")),
     Field("WIZARD_MODEL_PROVIDERS", "Sign-ins people may use", "gemini", "Whose model may answer, each under the "
-          "person's own sign-in: gemini, chatgpt, claude. List only the ones your company allows; gemini is always one.",
-          "gemini, chatgpt, claude"),
-    Field("WIZARD_CHATGPT_MODELS", "ChatGPT models", "gemini", "The models Account offers after Sign in with ChatGPT, "
-          "separated by commas; the first is the default.", "gpt-5.5, gpt-5.4, gpt-5.4-mini"),
-    Field("WIZARD_CLAUDE_MODELS", "Claude models", "gemini", "The models Account offers after Sign in with Claude, "
+          "person's own sign-in: gemini, chatgpt, claude-code (their own Claude Code, on their own PC), claude (their own "
+          "Anthropic API key). List only the ones your company allows; gemini is always one.",
+          "gemini, chatgpt, claude-code, claude"),
+    Field("WIZARD_CHATGPT_MODELS", "ChatGPT models", "gemini", "The models Account offers when the ChatGPT account's own "
+          "list cannot be read, separated by commas; the first is the default.",
+          "gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-5.5"),
+    Field("WIZARD_CODEX_CLIENT_VERSION", "Codex version for the ChatGPT model list", "gemini", "OpenAI lists an "
+          "account's models by the version of its Codex program. Wizard names a recent one; raise it when a new model "
+          "is missing from the list.", "0.166.0"),
+    Field("WIZARD_CLAUDE_CODE", "Claude Code program", "gemini", "The full path of the claude program on this PC, when "
+          "Wizard does not find it where its installers put it.", r"C:\Users\you\.local\bin\claude.exe"),
+    Field("WIZARD_CLAUDE_CODE_MODELS", "Claude Code models", "gemini", "The models Account offers for Claude Code, "
+          "separated by commas: Claude Code's own names (fable, opus, sonnet, haiku) or full model ids; default leaves "
+          "the choice to the person's plan. The first is the default.", "default, fable, opus, sonnet, haiku"),
+    Field("WIZARD_CLAUDE_MODELS", "Claude API models", "gemini", "The models Account offers with an Anthropic API key, "
           "separated by commas; the first is the default.",
           "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2"),
     Field("WIZARD_RUN_TIMEOUT_S", "Time limit per run", "runs", f"Up to {MAX_RUN_TIMEOUT_S // 60} minutes "

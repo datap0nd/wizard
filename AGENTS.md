@@ -27,8 +27,12 @@ around a precomputed result is withdrawn. Its credential, entitlement, DLP and h
   label it verified.
 - Run each Gemini request under the requesting user's own enterprise identity, with isolated per-user state
   (`GEMINI_CLI_HOME` + `GEMINI_FORCE_FILE_STORAGE=true`, or the per-user Code Assist token). The same holds for the
-  other sign-ins a person may choose in Your account (ChatGPT, Claude): the person's own account, kept encrypted in
-  their own folder, never the environment's credentials, and only the providers `WIZARD_MODEL_PROVIDERS` allows.
+  other sign-ins a person may choose in Your account (ChatGPT, an Anthropic API key): the person's own account, kept
+  encrypted in their own folder, never the environment's credentials, and only the providers `WIZARD_MODEL_PROVIDERS`
+  allows. A Claude plan answers only through the person's own installed, unmodified Claude Code, started with Wizard's
+  tools alone and offered only to the person at their own PC: never build a Claude plan sign-in into Wizard, take or
+  store a Claude plan token, or imitate Claude Code
+  ([decision](docs/decisions/2026-12-11-claude-code-and-account-models.md)).
 - Keep company content (knowledge notes, report catalogs) in the owner's private enterprise GitHub repository, which the
   desktop app reads with a read-only token, or in a local `content\` folder. The repository is the master copy of the
   notes, and a task run is their only writer (below; [decision](docs/decisions/2026-11-02-tasks-only-writer.md)): there

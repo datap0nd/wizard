@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,9 +29,15 @@ from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge
 from .secret_box import SecretBox
 
 API_BASE = "https://chatgpt.com/backend-api/codex"
-DEFAULT_MODEL = "gpt-5.5"
-# What the Account page offers; WIZARD_CHATGPT_MODELS replaces the list when OpenAI's models change.
-MODELS = ("gpt-5.5", "gpt-5.4", "gpt-5.4-mini")
+DEFAULT_MODEL = "gpt-6.2-sol"
+# The models offered when the account's own list cannot be read (catalog below); WIZARD_CHATGPT_MODELS replaces them.
+MODELS = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-5.5")
+# The account's model list is asked for as Codex CLI asks (GET {base}/models?client_version=x.y.z): the service leaves
+# out models that need a newer client than the version named. 0.166.0 is the level of Codex's newest bundled models on
+# 11 Dec 2026, and Wizard uses nothing of the protocol beyond it; WIZARD_CODEX_CLIENT_VERSION names another.
+CLIENT_VERSION = "0.166.0"
+CATALOG_TTL_S = 600.0
+MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
 SIGNIN_CODE = "chatgpt_signin_required"
 MAX_STEPS = 200  # a runaway backstop, as for Gemini: the run's time limit and Wizard's tool checks end a long run
 MAX_RETRIES = 8
@@ -138,8 +145,9 @@ class ChatGPTRuntime:
 
     def __init__(self, model: str, secret_box: SecretBox, thinking: str = "high", api_base: str = API_BASE,
                  transport: httpx.AsyncBaseTransport | None = None, proxy: str | None = None, max_steps: int = MAX_STEPS,
-                 version: str = "dev"):
+                 version: str = "dev", client_version: str | None = None):
         self.model = model
+        self.client_version = client_version or CLIENT_VERSION
         self.secret_box = secret_box
         self.effort = EFFORT.get(thinking, "medium")
         self.api_base = api_base
@@ -151,6 +159,55 @@ class ChatGPTRuntime:
 
     def label(self) -> str:
         return f"ChatGPT sign-in · {self.model}"
+
+    @staticmethod
+    def catalog_path(user_home: Path) -> Path:
+        return user_home / "chatgpt-models.json"
+
+    def known_models(self, user_home: Path) -> list[dict[str, str]] | None:
+        """The account's own models as last read ([{id, name}], the account's default first), or None if never read."""
+        try:
+            kept = json.loads(self.catalog_path(user_home).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        models = kept.get("models") if isinstance(kept, dict) else None
+        if not isinstance(models, list):
+            return None
+        return [{"id": m["id"], "name": str(m.get("name") or m["id"])} for m in models
+                if isinstance(m, dict) and isinstance(m.get("id"), str) and MODEL_ID.match(m["id"])] or None
+
+    async def catalog(self, user_home: Path, fresh: bool = False) -> list[dict[str, str]] | None:
+        """Reads the models this person's ChatGPT account may use, as Codex CLI does, and keeps the list in their folder.
+        The models the service marks for its picker, in its own order. None (and the last list stays) when the person
+        is not signed in or the service does not answer: the list is a convenience, never a reason to fail."""
+        path = self.catalog_path(user_home)
+        try:
+            if not fresh and time.time() - path.stat().st_mtime < CATALOG_TTL_S:
+                return self.known_models(user_home)
+        except OSError:
+            pass
+        if self.signed_in(user_home) is None:
+            return None
+        try:
+            async with self._http() as http:
+                tokens = await self._tokens_for(http, user_home)
+                headers = {k: v for k, v in self._headers(tokens, "models").items() if k not in ("session_id", "Accept")}
+                response = await http.get(f"{self.api_base}/models", params={"client_version": self.client_version},
+                                          headers={**headers, "Accept": "application/json"}, timeout=15.0)
+            response.raise_for_status()
+            listed = response.json().get("models")
+        except (AgentFailure, httpx.HTTPError, ValueError, AttributeError) as error:
+            log.info("chatgpt models: not read (%s)", type(error).__name__ if not isinstance(error, httpx.HTTPStatusError)
+                     else f"HTTP {error.response.status_code}")
+            return None
+        shown = [m for m in listed if isinstance(m, dict) and isinstance(m.get("slug"), str) and MODEL_ID.match(m["slug"])
+                 and m.get("visibility", "list") == "list"] if isinstance(listed, list) else []
+        shown.sort(key=lambda m: int(m["priority"]) if isinstance(m.get("priority"), int) else 10**6)
+        models = [{"id": m["slug"], "name": str(m.get("display_name") or m["slug"])[:80]} for m in shown]
+        if not models:
+            return None
+        await asyncio.to_thread(path.write_text, json.dumps({"models": models}), "utf-8")
+        return models
 
     @staticmethod
     def token_path(user_home: Path) -> Path:

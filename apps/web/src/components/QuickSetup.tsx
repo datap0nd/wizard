@@ -192,7 +192,7 @@ export function QuickSetup({boot, view, onExit, onFinish, onAccount, onImported,
           and nobody else's. Sign in once; Wizard keeps the sign-in encrypted on this PC and never sees your password.</p>
         <GeminiLink boot={boot} onChanged={onAccount} tone="setup" />
         {boot.models?.enabled && boot.models.providers.length > 1 && (
-          <p className="text-xs text-ink-3">Prefer ChatGPT or Claude? Sign in with them, and choose your model, under Your account.</p>)}
+          <p className="text-xs text-ink-3">Prefer ChatGPT or Claude? Set them up, and choose your model, under Your account.</p>)}
         {runtime && !runtime.ready && runtime.reason && done('gemini', boot, view, portals) && (
           <p className="rounded-lg bg-warn-soft px-3 py-2 text-xs text-ink">{runtime.reason}</p>)}
       </div>

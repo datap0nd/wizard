@@ -63,7 +63,7 @@ Quick setup is always at the top of Settings, and in the menu of Wizard's icon n
 | **Welcome** and **How it works** | Read what Wizard does and how to read an answer. |
 | **Settings file** | Press **Choose the settings file…** and pick `wizard.provision`. Wizard checks it, stores it safely and restarts in a few seconds. Then delete the file: it holds passwords. |
 | **Gemini** | Press **Sign in with Google** and sign in with your company account. Google shows a code: copy it, paste it into Wizard and press **Link**. |
-| | Prefer ChatGPT or Claude? Skip this step and sign in under **Your account** instead (see [Choose your model](#choose-your-model)). |
+| | Prefer ChatGPT or Claude? Skip this step and set them up under **Your account** instead (see [Choose your model](#choose-your-model)). |
 | **Portals** | Press **Sign in to the portals**. A browser window opens with one tab per portal. Sign in to each as usual, then close the window. |
 | **Check** | Press **Test the connections**. Each one should turn green. |
 
@@ -153,20 +153,28 @@ and settings stay.
 Wizard answers with Gemini unless you choose otherwise. Click the person icon at the top right (**Your account**):
 
 - **Sign in with ChatGPT**: a browser tab opens at OpenAI; sign in with your ChatGPT account. Wizard then answers under
-  your ChatGPT plan. If the browser ends on a page it cannot open, copy that page's address and paste it into Wizard.
-- **Sign in with Claude**: a browser tab opens at the Claude Console (platform.claude.com); sign in, copy the code it
-  shows and paste it into Wizard. Or paste an Anthropic API key. Either way, usage is billed to that Console
-  organisation like any API use; a claude.ai Pro or Max plan cannot be used here.
-- **Model**: pick which of your sign-ins answers, and which of its models. Your next question uses it.
+  your ChatGPT plan, with the models your account has. If the browser ends on a page it cannot open, copy that page's
+  address and paste it into Wizard.
+- **Claude Code** (for a Claude plan: Enterprise, Team, Max or Pro): Wizard answers through Claude Code, Anthropic's
+  own program, on your PC. Install Claude Code, open a terminal and run `claude auth login`, sign in with your work
+  account, then press **Check again** and **Answer with Claude Code**. Answers count against your Claude plan like
+  anything else you do in Claude Code. Wizard has no "Sign in with Claude" of its own: Anthropic allows the plan
+  sign-in only in its own programs, and Wizard keeps no Claude sign-in.
+- **Claude API**: paste an Anthropic API key, if your company has API usage. It is billed to that API account, not
+  to a Claude plan.
+- **Model**: pick which of these answers, and which of its models. Your next question uses it. A model that is not in
+  the list yet can be typed: choose **Other model…**.
 
-Your company may have switched ChatGPT or Claude off; then they are not shown.
+Your company may have switched ChatGPT or Claude off; then they are not shown. Claude Code is shown only on your own
+PC.
 
 ## Your data and privacy
 
 - Wizard only reads. It changes nothing in the company's systems.
 - Your questions, and what Wizard reads to answer them, go to Gemini under your own company Google account, just as
   when you use Gemini yourself. If you choose ChatGPT or Claude instead, they go to OpenAI or Anthropic under the
-  account you signed in with: use only an account your company allows for its data.
+  account you signed in with (for Claude Code, the account Claude Code is signed in to): use only an account your
+  company allows for its data.
 - Wizard never sees or stores your passwords. Its own browser keeps your portal sign-ins, as any browser does.
 - Your analyses stay on your PC.
 

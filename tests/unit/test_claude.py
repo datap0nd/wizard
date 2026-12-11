@@ -1,4 +1,4 @@
-"""Sign in with Claude and the Claude runtime, against a scripted fake of Anthropic's API (no network).
+"""The Claude API runtime (the person's own Anthropic API key), against a scripted fake of Anthropic's API (no network).
 
 The runtime calls Anthropic through its own SDK; the fake answers at the SDK's HTTP transport (httpx2), so what is
 checked here is what would go over the wire: the person's own credential, the request, and the conversation sent back."""
@@ -6,15 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
-import httpx
 import httpx2
 import pytest
 
-from wizard_agent import claude, claude_oauth
+from wizard_agent import claude
 from wizard_agent.claude import ClaudeRuntime
 from wizard_agent.runtime import AgentFailure, AgentRequest
 from wizard_agent.secret_box import SecretBox
@@ -72,28 +69,6 @@ class FakeAnthropic:
         return self.turns[len(self.requests) - 1]
 
 
-class FakeConsole:
-    """Anthropic's OAuth token endpoint."""
-
-    def __init__(self, accept: bool = True):
-        self.accept = accept
-        self.requests: list[tuple[httpx.Headers, dict]] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == claude_oauth.TOKEN_ENDPOINT
-        form = (json.loads(request.content) if request.headers["content-type"].startswith("application/json")
-                else {k: v[0] for k, v in parse_qs(request.content.decode()).items()})
-        self.requests.append((request.headers, form))
-        if not self.accept:
-            return httpx.Response(400, json={"error": "invalid_grant"})
-        body = {"access_token": f"sk-ant-oat01-access-{len(self.requests)}", "expires_in": 3600, "token_type": "Bearer",
-                "refresh_token": f"sk-ant-ort01-refresh-{len(self.requests) + 1}"}
-        if form["grant_type"] == "authorization_code":
-            body.update(account={"uuid": "a1", "email_address": "ceo@wizard.test"},
-                        organization={"uuid": "o1", "name": "Wizard Test Org"}, workspace={"id": "wrkspc_1", "name": "Default"})
-        return httpx.Response(200, json=body)
-
-
 class Bridge:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
@@ -130,16 +105,11 @@ class Bridge:
         return []
 
 
-def make(tmp_path: Path, fake: FakeAnthropic, *, signed_in: claude_oauth.Tokens | None = None, console: FakeConsole | None = None
-         ) -> tuple[ClaudeRuntime, AgentRequest, SecretBox]:
+def make(tmp_path: Path, fake: FakeAnthropic) -> tuple[ClaudeRuntime, AgentRequest, SecretBox]:
     box = SecretBox(force_plain=True)
     home = tmp_path / "users" / "a"
-    if signed_in:
-        box.write(ClaudeRuntime.token_path(home), signed_in.dumps())
-    else:
-        box.write(ClaudeRuntime.key_path(home), KEY)
-    runtime = ClaudeRuntime("claude-opus-5-5", box, transport=httpx2.MockTransport(fake),
-                            oauth_transport=httpx.MockTransport(console) if console else None)
+    box.write(ClaudeRuntime.key_path(home), KEY)
+    runtime = ClaudeRuntime("claude-opus-5-5", box, transport=httpx2.MockTransport(fake))
     request = AgentRequest(run_id="run_1", user_id="u-ceo", user_email="ceo@wizard.test", user_home=home,
                            prompt="Which market?", question="Which market?", kind="ask")
     return runtime, request, box
@@ -168,34 +138,6 @@ def no_waiting(monkeypatch):
 
 CALL = {"type": "tool_use", "id": "toolu_1", "name": "nerp_run_report", "input": {"report_id": "nerp-mkt-spend-quarterly"}}
 THOUGHT = {"type": "thinking", "signature": "sig-abc"}
-
-
-def test_sign_in_address_is_the_console_flow_of_anthropics_cli():
-    url, state, verifier = claude_oauth.start_link()
-    query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
-    assert url.startswith("https://platform.claude.com/oauth/authorize?")
-    assert query["client_id"] == claude_oauth.ANT_CLI_CLIENT_ID and query["redirect_uri"] == claude_oauth.CODE_PAGE
-    assert query["code_challenge_method"] == "S256" and query["state"] == state and verifier not in url
-    assert "user:inference" in query["scope"]
-    assert claude_oauth.pasted_code(" the-code#the-state ") == ("the-code", "the-state")
-    assert claude_oauth.pasted_code("the-code") == ("the-code", None)
-
-
-def test_code_exchange_is_form_encoded_with_the_state_and_keeps_who_signed_in():
-    console = FakeConsole()
-
-    async def exchange():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(console)) as http:
-            return await claude_oauth.exchange_code(http, "the-code", "the-state", "the-verifier")
-
-    tokens = asyncio.run(exchange())
-    headers, form = console.requests[0]
-    assert headers["content-type"].startswith("application/x-www-form-urlencoded") and "anthropic-beta" not in headers
-    assert form == {"grant_type": "authorization_code", "code": "the-code", "code_verifier": "the-verifier",
-                    "client_id": claude_oauth.ANT_CLI_CLIENT_ID, "redirect_uri": claude_oauth.CODE_PAGE, "state": "the-state"}
-    assert (tokens.email, tokens.organization, tokens.workspace, tokens.workspace_id) == (
-        "ceo@wizard.test", "Wizard Test Org", "Default", "wrkspc_1")
-    assert claude_oauth.Tokens.loads(tokens.dumps()) == tokens
 
 
 def test_agent_loop_runs_tool_calls_and_sends_thinking_back_unchanged(tmp_path, monkeypatch):
@@ -228,34 +170,7 @@ def test_agent_loop_runs_tool_calls_and_sends_thinking_back_unchanged(tmp_path, 
     assert events[-1] == ("agent_stats", {"stats": {"tool_calls": 1, "input_tokens": 300, "output_tokens": 40}})
 
 
-def test_a_console_sign_in_answers_with_its_own_token_and_workspace_and_is_refreshed(tmp_path):
-    console = FakeConsole()
-    fake = FakeAnthropic([stream([{"type": "text", "text": "Done."}])])
-    tokens = claude_oauth.Tokens("sk-ant-oat01-old", "sk-ant-ort01-refresh-1", time.time() + 10, "ceo@wizard.test",
-                                 "Wizard Test Org", "Default", "wrkspc_1")
-    runtime, request, box = make(tmp_path, fake, signed_in=tokens, console=console)
-    run(runtime, request, Bridge())
-    headers, form = console.requests[0]
-    assert headers["anthropic-beta"] == "oauth-2025-04-20" and headers["content-type"].startswith("application/json")
-    assert form == {"grant_type": "refresh_token", "refresh_token": "sk-ant-ort01-refresh-1",
-                    "client_id": claude_oauth.ANT_CLI_CLIENT_ID}
-    sent = fake.headers[0]
-    assert sent["authorization"] == "Bearer sk-ant-oat01-access-1"
-    assert "oauth-2025-04-20" in sent["anthropic-beta"] and sent["anthropic-workspace-id"] == "wrkspc_1"
-    stored = claude_oauth.Tokens.loads(box.read(ClaudeRuntime.token_path(request.user_home)))
-    assert stored and stored.refresh_token == "sk-ant-ort01-refresh-2" and stored.workspace_id == "wrkspc_1"
-
-
-def test_a_sign_in_that_has_run_out_asks_for_a_new_one(tmp_path):
-    fake = FakeAnthropic([])
-    tokens = claude_oauth.Tokens("sk-ant-oat01-old", "sk-ant-ort01-gone", time.time() - 10)
-    runtime, request, _ = make(tmp_path, fake, signed_in=tokens, console=FakeConsole(accept=False))
-    with pytest.raises(AgentFailure) as failure:
-        run(runtime, request, Bridge())
-    assert failure.value.code == "claude_signin_required" and not fake.requests
-
-
-def test_without_a_sign_in_or_key_nothing_is_asked(tmp_path):
+def test_without_a_key_nothing_is_asked(tmp_path):
     fake = FakeAnthropic([])
     runtime = ClaudeRuntime("claude-opus-5-5", SecretBox(force_plain=True), transport=httpx2.MockTransport(fake))
     home = tmp_path / "users" / "nobody"

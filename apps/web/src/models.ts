@@ -19,5 +19,7 @@ export function needsSignIn(boot: Bootstrap): boolean {
 /** What to call the missing sign-in. */
 export function signInWords(boot: Bootstrap): string {
   const provider = answering(boot);
-  return !provider || provider.id === 'gemini' ? 'Link your Gemini account' : `Sign in with ${provider.name}`;
+  if (!provider || provider.id === 'gemini') return 'Link your Gemini account';
+  if (provider.id === 'claude-code') return 'Sign in to Claude Code';
+  return provider.id === 'claude' ? 'Add your Anthropic API key' : `Sign in with ${provider.name}`;
 }
