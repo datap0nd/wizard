@@ -1,4 +1,4 @@
-"""Runtime interface shared by the Gemini CLI, Code Assist and replay runtimes."""
+"""Runtime interface shared by the Gemini CLI, Code Assist, ChatGPT, Claude and replay runtimes."""
 from __future__ import annotations
 
 import re
@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-RuntimeKind = Literal["gemini-cli", "code-assist", "replay"]
+RuntimeKind = Literal["gemini-cli", "code-assist", "replay", "chatgpt", "claude"]
 
 
 class AgentFailure(Exception):
@@ -25,7 +25,10 @@ def redact(text: str, *secrets: str) -> str:
     for secret in secrets:
         if secret:
             text = text.replace(secret, "[redacted]")
-    return re.sub(r"(ya29\.[A-Za-z0-9_\-]+|1//[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{30,})", "[redacted]", text)
+    # Google access and refresh tokens and API keys; Anthropic keys and sign-in tokens (sk-ant-...); OpenAI's sign-in
+    # tokens, which are JWTs (three base64url parts).
+    return re.sub(r"(ya29\.[A-Za-z0-9_\-]+|1//[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{30,}|sk-ant-[A-Za-z0-9_\-]{16,}"
+                  r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})", "[redacted]", text)
 
 
 @dataclass

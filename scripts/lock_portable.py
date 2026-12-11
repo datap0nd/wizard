@@ -46,9 +46,30 @@ def pip(*args: str) -> None:
     subprocess.run([sys.executable, "-m", "pip", *args, "--disable-pip-version-check"], check=True, cwd=ROOT)
 
 
+TARGET = {"sys_platform": "win32", "platform_system": "Windows", "os_name": "nt", "platform_machine": "AMD64",
+          "python_version": "3.13", "python_full_version": PYTHON_VERSION, "implementation_name": "cpython",
+          "platform_python_implementation": "CPython"}
+
+
+def for_windows(requirements: list[str]) -> list[str]:
+    """The project's requirements as the Windows target sees them. pip judges a marker such as
+    `sys_platform == 'win32'` by the machine it runs on, so run on Linux it would silently leave pywin32 out of the lock:
+    the markers are judged here for the target instead, and written without them."""
+    from pip._vendor.packaging.requirements import Requirement
+
+    kept = []
+    for text in requirements:
+        requirement = Requirement(text)
+        if requirement.marker is None:
+            kept.append(text)
+        elif requirement.marker.evaluate({**TARGET, "extra": ""}):
+            kept.append(text.split(";", 1)[0].strip())
+    return kept
+
+
 def resolve(upgrade: bool) -> list[tuple[str, str]]:
     """Pins for CPython 3.13 / Windows x64, resolved by pip for that target (not for this machine)."""
-    requirements = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+    requirements = for_windows(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"])
     with tempfile.TemporaryDirectory() as scratch:
         constraints = Path(scratch) / "constraints.txt"
         current = ROOT / "dependencies.lock.json"
@@ -67,6 +88,11 @@ def main() -> int:
     parser.add_argument("--upgrade", action="store_true", help="re-resolve every pin instead of keeping current ones")
     args = parser.parse_args()
     pins = resolve(args.upgrade)
+    current = ROOT / "dependencies.lock.json"
+    before = {p["name"] for p in json.loads(current.read_text(encoding="utf-8"))["packages"]} if current.is_file() else set()
+    gone = sorted(before - {name.replace("_", "-").lower() for name, _ in pins})
+    if gone:  # Right after a dependency was removed; a surprise otherwise (a Windows-only library resolved elsewhere).
+        print(f"No longer locked: {', '.join(gone)}.")
     wheels = WORK / "wheels"
     shutil.rmtree(WORK, ignore_errors=True)
     wheels.mkdir(parents=True)

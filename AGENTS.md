@@ -26,7 +26,9 @@ around a precomputed result is withdrawn. Its credential, entitlement, DLP and h
   The dashboards tools send only GET requests, only to those repositories, with the read-only dashboards token. Never
   label it verified.
 - Run each Gemini request under the requesting user's own enterprise identity, with isolated per-user state
-  (`GEMINI_CLI_HOME` + `GEMINI_FORCE_FILE_STORAGE=true`, or the per-user Code Assist token).
+  (`GEMINI_CLI_HOME` + `GEMINI_FORCE_FILE_STORAGE=true`, or the per-user Code Assist token). The same holds for the
+  other sign-ins a person may choose in Your account (ChatGPT, Claude): the person's own account, kept encrypted in
+  their own folder, never the environment's credentials, and only the providers `WIZARD_MODEL_PROVIDERS` allows.
 - Keep company content (knowledge notes, report catalogs) in the owner's private enterprise GitHub repository, which the
   desktop app reads with a read-only token, or in a local `content\` folder. The repository is the master copy of the
   notes, and a task run is their only writer (below; [decision](docs/decisions/2026-11-02-tasks-only-writer.md)): there
@@ -68,7 +70,8 @@ around a precomputed result is withdrawn. Its credential, entitlement, DLP and h
   question, `portal_run` refuses Gemini's own `evaluate` steps on a GSCM report that has a saved script; a task or a
   Map run may still open it.
 - Run executives under the developer's cached CLI session or any shared Gemini login. Never fall back to another
-  user's credentials when a user's own sign-in is missing: fail with a clear "link your account" state.
+  user's credentials, or to another provider than the one the person chose, when a user's own sign-in is missing:
+  fail with a clear "link your account" state.
 - Add write, export, email, shell, arbitrary SQL, arbitrary URL or browser-automation tools for corporate systems.
   The one exception, an owner decision
   ([docs/decisions/2026-10-06-live-postgresql.md](docs/decisions/2026-10-06-live-postgresql.md)):

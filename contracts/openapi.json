@@ -2011,6 +2011,265 @@
         }
       }
     },
+    "/api/v1/account/models": {
+      "get": {
+        "summary": "Model Accounts",
+        "operationId": "model_accounts_api_v1_account_models_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Model Accounts Api V1 Account Models Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Choose Model",
+        "operationId": "choose_model_api_v1_account_models_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelChoiceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Choose Model Api V1 Account Models Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/account/chatgpt/link": {
+      "post": {
+        "summary": "Chatgpt Link",
+        "operationId": "chatgpt_link_api_v1_account_chatgpt_link_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Chatgpt Link Api V1 Account Chatgpt Link Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/account/chatgpt/link/complete": {
+      "post": {
+        "summary": "Chatgpt Link Complete",
+        "operationId": "chatgpt_link_complete_api_v1_account_chatgpt_link_complete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PastedCodeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Chatgpt Link Complete Api V1 Account Chatgpt Link Complete Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/account/chatgpt": {
+      "delete": {
+        "summary": "Chatgpt Unlink",
+        "operationId": "chatgpt_unlink_api_v1_account_chatgpt_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Chatgpt Unlink Api V1 Account Chatgpt Delete"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/account/claude/link": {
+      "post": {
+        "summary": "Claude Link",
+        "operationId": "claude_link_api_v1_account_claude_link_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Claude Link Api V1 Account Claude Link Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/account/claude/link/complete": {
+      "post": {
+        "summary": "Claude Link Complete",
+        "operationId": "claude_link_complete_api_v1_account_claude_link_complete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PastedCodeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Claude Link Complete Api V1 Account Claude Link Complete Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/account/claude/key": {
+      "put": {
+        "summary": "Claude Key",
+        "description": "The person's own Anthropic API key, as the other way in. Anthropic is asked whether it accepts the key before\nit is kept; the key is stored in the person's secret store and never shown again.",
+        "operationId": "claude_key_api_v1_account_claude_key_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiKeyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Claude Key Api V1 Account Claude Key Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/account/claude": {
+      "delete": {
+        "summary": "Claude Unlink",
+        "operationId": "claude_unlink_api_v1_account_claude_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Claude Unlink Api V1 Account Claude Delete"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/portals": {
       "get": {
         "summary": "Portals Status",
@@ -3384,6 +3643,23 @@
   },
   "components": {
     "schemas": {
+      "ApiKeyBody": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 400,
+            "minLength": 20,
+            "pattern": "^\\S+$",
+            "title": "Key"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "title": "ApiKeyBody"
+      },
       "CaseBody": {
         "properties": {
           "title": {
@@ -3618,6 +3894,61 @@
           "text"
         ],
         "title": "MemoryBody"
+      },
+      "ModelChoiceBody": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "gemini",
+              "chatgpt",
+              "claude"
+            ],
+            "title": "Provider"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "provider"
+        ],
+        "title": "ModelChoiceBody"
+      },
+      "PastedCodeBody": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "State"
+          },
+          "code": {
+            "type": "string",
+            "maxLength": 4096,
+            "minLength": 4,
+            "title": "Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "state",
+          "code"
+        ],
+        "title": "PastedCodeBody",
+        "description": "What the person pasted to finish a ChatGPT or Claude sign-in: a code, `code#state`, or the address the browser\nended on."
       },
       "PromptQueueBody": {
         "properties": {

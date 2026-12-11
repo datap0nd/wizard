@@ -27,6 +27,9 @@ from . import knowledge_sync, provisioning, source_order
 from .source_order import Entry as SourceEntry
 
 RUNTIMES = ("gemini-cli", "code-assist", "replay")
+# Whose model may answer: each person signs in to the ones they use and chooses one in Account (providers.py).
+MODEL_PROVIDERS = ("gemini", "chatgpt", "claude")
+MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
 # Saved by the in-app model picker, which was removed: ignored in this PC's settings layer.
 PICKER_KEYS = ("WIZARD_GEMINI_MODEL", "WIZARD_GEMINI_FALLBACK_MODEL")
 KB_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
@@ -71,6 +74,13 @@ class Settings:
     # Gemini CLI, Flash and Pro stand in for each other (owner, 20 Oct 2026: "fall back to Pro, 3.1 Pro preview").
     fallback_model: str | None = "gemini-3.1-pro-preview"
     thinking: str = "high"
+    # The sign-ins people may answer with (WIZARD_MODEL_PROVIDERS): Gemini as configured above, ChatGPT (the person's own
+    # ChatGPT plan) and Claude (their own Claude Console sign-in or API key). A company that allows only some of them
+    # lists those. The models each offers in Account, the first being its default (WIZARD_CHATGPT_MODELS,
+    # WIZARD_CLAUDE_MODELS); Gemini offers the model above and its fallback.
+    model_providers: tuple[str, ...] = MODEL_PROVIDERS
+    chatgpt_models: tuple[str, ...] = ("gpt-5.5", "gpt-5.4", "gpt-5.4-mini")
+    claude_models: tuple[str, ...] = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
     gemini_cli_js: str | None = None
     node: str | None = None
     gemini_fake_responses: str | None = None
@@ -245,6 +255,21 @@ def load_settings(env: dict[str, str] | None = None, env_file: Path | None = Non
     settings.thinking = get("WIZARD_GEMINI_THINKING", "high") or "high"
     if settings.thinking not in ("high", "low", "none"):
         raise ConfigError("WIZARD_GEMINI_THINKING must be high, low or none")
+    allowed = get("WIZARD_MODEL_PROVIDERS")
+    if allowed is not None and allowed.strip():
+        listed_providers = tuple(dict.fromkeys(p.strip().lower() for p in allowed.split(",") if p.strip()))
+        unknown = [p for p in listed_providers if p not in MODEL_PROVIDERS]
+        if unknown or "gemini" not in listed_providers:
+            raise ConfigError(f"WIZARD_MODEL_PROVIDERS lists gemini and any of {', '.join(MODEL_PROVIDERS[1:])}, separated "
+                              "by commas")
+        settings.model_providers = listed_providers
+    for key, field_name, listed in (("WIZARD_CHATGPT_MODELS", "chatgpt_models", get("WIZARD_CHATGPT_MODELS")),
+                                    ("WIZARD_CLAUDE_MODELS", "claude_models", get("WIZARD_CLAUDE_MODELS"))):
+        if listed is not None and listed.strip():
+            models = tuple(dict.fromkeys(m.strip() for m in listed.split(",") if m.strip()))
+            if not all(MODEL_ID.match(m) for m in models):
+                raise ConfigError(f"{key} is a list of model ids separated by commas (the first is the default)")
+            setattr(settings, field_name, models)
     settings.gemini_cli_js = get("WIZARD_GEMINI_CLI_JS")
     settings.node = get("WIZARD_NODE")
     settings.gemini_fake_responses = get("WIZARD_GEMINI_FAKE_RESPONSES")

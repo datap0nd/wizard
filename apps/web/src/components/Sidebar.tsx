@@ -8,6 +8,7 @@ import {QuotaRing} from './QuotaRing';
 import mark from '@/assets/wizard-mark.svg';
 import {SourceExplorer} from './SourceExplorer';
 import {RecurringPanel} from './RecurringPanel';
+import {answering, needsSignIn, signInWords} from '@/models';
 import type {Bootstrap, ConversationSummary} from '@/types';
 
 interface Props {
@@ -31,6 +32,7 @@ export function Sidebar({boot, conversations, currentId, onNew, onSelect, onRena
   const [tab, setTab] = useState<'chats' | 'recurring' | 'sources'>('chats');
   const recurring = !!boot.metronome?.enabled;
   const account = boot.gemini_account;
+  const provider = answering(boot);
   return (
     <aside aria-label="Navigation" className="flex h-full w-[272px] shrink-0 flex-col border-r border-line bg-surface">
       <div className="flex items-center gap-2 px-3 py-3">
@@ -56,12 +58,14 @@ export function Sidebar({boot, conversations, currentId, onNew, onSelect, onRena
           <span className="min-w-0 flex-1">
             <span className="block truncate text-[13px] font-medium">{boot.identity?.name}</span>
             <span className="flex items-center gap-1.5 text-[11.5px] text-ink-3">
-              <i className={cn('size-1.5 rounded-full', !account?.needs_link ? 'bg-slate-400' : account.linked ? 'bg-emerald-600' : 'bg-amber-500')} aria-hidden="true" />
-              {!account?.needs_link ? `${boot.identity?.role} · replay mode` : account.linked ? `Gemini linked${account.google_email ? ` · ${account.google_email}` : ''}` : 'Link your Gemini account'}
+              <i className={cn('size-1.5 rounded-full', !account?.needs_link ? 'bg-slate-400' : !needsSignIn(boot) ? 'bg-emerald-600' : 'bg-amber-500')} aria-hidden="true" />
+              {!account?.needs_link ? `${boot.identity?.role} · replay mode` : needsSignIn(boot) ? signInWords(boot)
+                : provider && provider.id !== 'gemini' ? `${provider.name} · ${boot.models?.model}`
+                : `Gemini linked${account.google_email ? ` · ${account.google_email}` : ''}`}
             </span>
           </span>
         </button>
-        <QuotaRing enabled={!!account?.needs_link && !!account.linked} busy={busy} />
+        <QuotaRing enabled={!!account?.needs_link && !!account.linked && (!provider || provider.id === 'gemini')} busy={busy} />
         </div>
         <div className="flex">
           <Button variant="ghost" size="xs" className="flex-1 justify-start text-ink-3" onClick={onLogout}><LogOut />Sign out</Button>

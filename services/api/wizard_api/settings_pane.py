@@ -75,7 +75,8 @@ class Field:
 
 
 SECTIONS = [
-    ("gemini", "Gemini", "The model answers under your own Google sign-in."),
+    ("gemini", "Gemini", "The model answers under your own sign-in: Google's for Gemini, and the others people may "
+                         "choose in Account (ChatGPT, Claude)."),
     ("runs", "Runs", "How long one answer may take and how many tool calls it may make: backstops for a run that goes "
                      "astray, not budgets. Before the time limit Gemini is told to stop gathering data and answer, so a "
                      "long run still ends with an answer. Each question, queued prompt and round of a task or a portal "
@@ -113,6 +114,14 @@ FIELDS = [
     Field("WIZARD_GEMINI_THINKING", "Thinking", "gemini", "How much Gemini thinks before each step: high gives the best "
           "answers, low is faster. Model default sends no setting.", "high", ("high", "low", "none"),
           ("High", "Low", "Model default")),
+    Field("WIZARD_MODEL_PROVIDERS", "Sign-ins people may use", "gemini", "Whose model may answer, each under the "
+          "person's own sign-in: gemini, chatgpt, claude. List only the ones your company allows; gemini is always one.",
+          "gemini, chatgpt, claude"),
+    Field("WIZARD_CHATGPT_MODELS", "ChatGPT models", "gemini", "The models Account offers after Sign in with ChatGPT, "
+          "separated by commas; the first is the default.", "gpt-5.5, gpt-5.4, gpt-5.4-mini"),
+    Field("WIZARD_CLAUDE_MODELS", "Claude models", "gemini", "The models Account offers after Sign in with Claude, "
+          "separated by commas; the first is the default.",
+          "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2"),
     Field("WIZARD_RUN_TIMEOUT_S", "Time limit per run", "runs", f"Up to {MAX_RUN_TIMEOUT_S // 60} minutes "
           f"({MAX_RUN_TIMEOUT_S // 3600} hours). In its last minutes Gemini stops gathering data and writes its answer "
           "with what it has.", "30", low=1, high=MAX_RUN_TIMEOUT_S // 60, scale=60, unit="minutes"),

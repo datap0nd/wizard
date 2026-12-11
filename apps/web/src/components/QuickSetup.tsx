@@ -8,6 +8,7 @@ import {cn} from '@/lib/utils';
 import {Button} from './ui/button';
 import {GeminiLink} from './GeminiLink';
 import {WizardSprite} from './WizardSprite';
+import {needsSignIn} from '@/models';
 import type {Bootstrap, GeminiAccount, PortalCheck, PortalStatus, SettingsTest, SettingsTestResult, SettingsView} from '@/types';
 
 /** The steps of Quick setup, in order (owner, 13 Nov 2026: "take them through Wizard, how it works, through the gemini
@@ -34,7 +35,7 @@ const MAX_FILE = 64 * 1024;
 /** Whether a step is done, for the tick beside its name. */
 function done(step: StepId, boot: Bootstrap, view: SettingsView, portals: PortalStatus | 'none' | null): boolean {
   if (step === 'file') return !!view.company_file;
-  if (step === 'gemini') return !boot.gemini_account?.needs_link || !!boot.gemini_account.linked;
+  if (step === 'gemini') return !needsSignIn(boot);
   if (step === 'portals') return !!(portals && portals !== 'none' && portals.last_sign_in);
   return false;
 }
@@ -190,6 +191,8 @@ export function QuickSetup({boot, view, onExit, onFinish, onAccount, onImported,
         <p className="text-[13.5px] text-ink-2">Wizard asks Gemini under your own enterprise Google account, so answers use your entitlement
           and nobody else's. Sign in once; Wizard keeps the sign-in encrypted on this PC and never sees your password.</p>
         <GeminiLink boot={boot} onChanged={onAccount} tone="setup" />
+        {boot.models?.enabled && boot.models.providers.length > 1 && (
+          <p className="text-xs text-ink-3">Prefer ChatGPT or Claude? Sign in with them, and choose your model, under Your account.</p>)}
         {runtime && !runtime.ready && runtime.reason && done('gemini', boot, view, portals) && (
           <p className="rounded-lg bg-warn-soft px-3 py-2 text-xs text-ink">{runtime.reason}</p>)}
       </div>
@@ -270,7 +273,7 @@ export function QuickSetup({boot, view, onExit, onFinish, onAccount, onImported,
             return <li key={id} className={cn('flex items-center gap-1.5', ok ? 'text-emerald-800' : 'text-ink-2')}>
               {ok ? <CheckCircle2 className="size-4" /> : none ? <Minus className="size-4 text-ink-3" /> : <XCircle className="size-4 text-ink-3" />}
               {id === 'file' ? (ok ? 'Settings file imported' : 'No settings file yet')
-                : id === 'gemini' ? (ok ? 'Gemini signed in' : 'Gemini not signed in yet: Wizard cannot answer until you are')
+                : id === 'gemini' ? (ok ? 'Signed in to the model' : 'Not signed in to Gemini (or another model) yet: Wizard cannot answer until you are')
                 : none ? 'No portals on this PC' : ok ? 'Signed in to the portals' : 'Not signed in to the portals yet'}
               {!ok && !none && <button type="button" className="ml-1 text-accent hover:underline" onClick={() => setIndex(STEPS.findIndex(x => x.id === id))}>Go back</button>}
             </li>;

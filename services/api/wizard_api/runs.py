@@ -72,8 +72,8 @@ TASK_WRITES = ("wizard_kb_save_notes", "wizard_kb_note_source", "wizard_task_fil
 # In a task these read what the task itself changes (the files left, a note it saved), so the same call can answer anew.
 TASK_REREADS = frozenset({"wizard_task_files", "wizard_kb_note_source", "wizard_browse_knowledge"})
 # Why a run could not run at all: a task's rounds stop at once instead of trying the next round.
-CANNOT_RUN = ("gemini_signin_required", "runtime_unavailable", "model_quota", "model_permission_denied",
-              "gemini_project_unresolved")
+CANNOT_RUN = ("gemini_signin_required", "chatgpt_signin_required", "claude_signin_required", "runtime_unavailable",
+              "model_quota", "model_permission_denied", "gemini_project_unresolved")
 # A new chat's name from Gemini (owner, 30 Oct 2026): asked beside the first answer; the answer waits at most this long
 # for it before it is shown finished, so the chat list it refreshes already has the name.
 TITLE_WAIT_S = 5.0
@@ -270,6 +270,9 @@ class ActiveRun:
     question: str
     parent_run_id: str | None
     runtime_kind: str
+    # Whose model answers this run: the sign-in and model the person chose in Account when the run started (it keeps
+    # them to its end, whatever they choose meanwhile). None only in tests that build a run by hand.
+    agent: AgentRuntime | None = None
     choice: SystemChoice | None = None  # the systems the person chose; None = Auto
     # Systems whose tools Gemini has been offered in this run (None: all). It only grows: a system switched off mid-run
     # keeps its tools in the list, and the gate refuses them, so earlier calls in the conversation stay valid.
@@ -606,6 +609,9 @@ def entitled_to(identity: Identity, evidence: dict[str, Any]) -> bool:
 class RunManager:
     def __init__(self, settings: Settings, store: Store, registry: ToolRegistry, services: Services, runtime: AgentRuntime):
         self.settings, self.store, self.registry, self.services, self.runtime = settings, store, registry, services, runtime
+        # Whose model answers a person's runs (providers.py: Gemini, ChatGPT or Claude under their own sign-in, and the
+        # model they chose); None: the one runtime above answers everyone.
+        self.pick: Callable[[Identity], AgentRuntime] | None = None
         self.active: dict[str, ActiveRun] = {}
         self._semaphore: asyncio.Semaphore | None = None
         self.attachments = Attachments(settings, store)
@@ -642,34 +648,44 @@ class RunManager:
         if len(self.active) >= self.settings.max_concurrent_runs * 4:
             raise Busy("Wizard is busy. Try again in a minute.")
         run_id = new_id("run")
+        agent = self.runtime_for(identity)
         shown_output = output if kind == "ask" and output in OUTPUTS else "analysis"
         row = {"id": run_id, "conversation_id": conversation_id, "user_id": identity.id, "kind": kind,
-               "question": question, "status": "queued", "runtime": self.runtime.kind, "runtime_label": self.runtime.label(),
-               "model": self.runtime.model, "check_status": "NOT_CHECKED", "parent_run_id": parent_run_id,
+               "question": question, "status": "queued", "runtime": agent.kind, "runtime_label": agent.label(),
+               "model": agent.model, "check_status": "NOT_CHECKED", "parent_run_id": parent_run_id,
                "created_at": now(), "systems": encode_systems(choice),
                "output": shown_output}
         self.store.create_run(row)
         self.store.touch_conversation(conversation_id, question[:80] if kind == "ask" else None)
-        run = ActiveRun(run_id, identity, conversation_id, kind, question, parent_run_id, self.runtime.kind, explore=explore,
+        run = ActiveRun(run_id, identity, conversation_id, kind, question, parent_run_id, agent.kind, agent=agent,
+                        explore=explore,
                         work=work, choice=choice, ever_on=None if choice is None else choice.on,
                         offers_ask=bool(choice and choice.off()), lane=lane, queued=queued, output=shown_output)
         self.active[run_id] = run
         loop = asyncio.get_running_loop()
-        if kind == "ask" and hasattr(self.runtime, "title") and len(self.store.runs(conversation_id)) == 1:
+        if kind == "ask" and hasattr(agent, "title") and len(self.store.runs(conversation_id)) == 1:
             run.title_task = loop.create_task(self._title(run, question[:80]))
         run.task = loop.create_task(self._execute(run))
         return row
 
     async def _title(self, run: ActiveRun, fallback: str) -> None:
-        """Gemini names a new chat from its first question (the Code Assist runtime only; the others keep the question).
+        """The model names a new chat from its first question (the runtimes Wizard runs the loop of; the others keep the
+        question).
         The name replaces the question only while the chat still carries it: a name the person gave it stays."""
         try:
-            title = await self.runtime.title(self.settings.user_home(run.identity.id), run.identity.id,  # type: ignore[attr-defined]
-                                             run.id, run.question)
+            title = await self.agent(run).title(self.settings.user_home(run.identity.id), run.identity.id,  # type: ignore[attr-defined]
+                                                run.id, run.question)
             if title and title != fallback:
                 self.store.retitle_conversation(run.identity.id, run.conversation_id, fallback, title)
         except Exception:  # noqa: BLE001 - a missing name never touches the answer
             log.exception("run %s: naming the chat failed", run.id)
+
+    def runtime_for(self, identity: Identity) -> AgentRuntime:
+        """Whose model answers this person's next run."""
+        return self.pick(identity) if self.pick else self.runtime
+
+    def agent(self, run: ActiveRun) -> AgentRuntime:
+        return run.agent or self.runtime
 
     def cancel(self, user_id: str, run_id: str) -> bool:
         run = self.active.get(run_id)
@@ -799,7 +815,7 @@ class RunManager:
             run.segment.clear()
         if kind == "agent_session":
             run.session = payload
-            self.store.update_run(run.id, session_id=payload.get("session_id"), model=payload.get("model") or self.runtime.model)
+            self.store.update_run(run.id, session_id=payload.get("session_id"), model=payload.get("model") or self.agent(run).model)
         elif kind == "agent_stats":
             run.stats = dict(payload.get("stats") or {})
         elif kind == "warning":
@@ -1111,8 +1127,7 @@ class RunManager:
         waiting += len(maps.unviewed(data)) if maps and data else 0  # mapped before the map kept every option (views)
         if status == "cancelled":
             exploration.state, exploration.message = "stopped", f"Round {exploration.round} was cancelled."
-        elif code in ("gemini_signin_required", "runtime_unavailable", "model_quota", "model_permission_denied",
-                      "gemini_project_unresolved"):
+        elif code in CANNOT_RUN:
             exploration.state = "failed"
             exploration.message = f"Round {exploration.round} could not run: {finished.get('error_message') or code}"
         elif run.needs_sign_in and not progressed:
@@ -1292,13 +1307,15 @@ class RunManager:
         try:
             async with self.semaphore:
                 self.store.update_run(run.id, status="running")
-                await self.emit(run, "run_started", {"run_id": run.id, "kind": run.kind, "runtime": self.runtime.kind,
-                                                     "runtime_label": self.runtime.label(), "model": self.runtime.model})
+                agent = self.agent(run)
+                await self.emit(run, "run_started", {"run_id": run.id, "kind": run.kind, "runtime": agent.kind,
+                                                     "runtime_label": agent.label(), "model": agent.model})
                 home = self.settings.user_home(run.identity.id)
-                ready = await self.runtime.readiness(home, run.identity.email)
-                if not ready.get("ready"):
-                    raise AgentFailure("gemini_signin_required" if "Link" in str(ready.get("reason")) else "runtime_unavailable",
-                                       str(ready.get("reason")))
+                ready = await agent.readiness(home, run.identity.email)
+                if not ready.get("ready"):  # never another person's sign-in: the run says which one is missing
+                    code = ready.get("code") or ("gemini_signin_required" if "Link" in str(ready.get("reason"))
+                                                 else "runtime_unavailable")
+                    raise AgentFailure(str(code), str(ready.get("reason")))
                 if run.kind not in LANES:  # a question (and its check or brief), not a mapping round or a task
                     run.sign_in_check = asyncio.get_running_loop().create_task(self._sign_in_check(run))
                 today = datetime.now().astimezone().date()  # the server's local date: on Gulf time UTC is still yesterday until 04:00
@@ -1326,8 +1343,8 @@ class RunManager:
                     history=history, internal_url=self.settings.internal_url,
                     run_token=run_token(self.settings.session_secret, run.id, run.identity.id, self.settings.run_timeout_s + 120))
                 run.started = time.monotonic()
-                await asyncio.wait_for(self.runtime.run(request, lambda k, p: self.emit(run, k, p), Bridge(self, run),
-                                                        lambda: run.cancelled),
+                await asyncio.wait_for(agent.run(request, lambda k, p: self.emit(run, k, p), Bridge(self, run),
+                                                 lambda: run.cancelled),
                                        timeout=self.settings.run_timeout_s + 30)
             await self._finish(run)
         except AgentFailure as failure:
@@ -1400,13 +1417,15 @@ class RunManager:
         """What the run card's Error details shows: the runtime's account of the failure (Google's reason and words),
         then where the run had got to. Never the prompt, the answer or private reasoning; tokens are redacted."""
         details = {"Error code": code, **found}
-        details.setdefault("Model", str(run.session.get("model") or self.runtime.model))
-        details["Connection"] = self.runtime.label()
+        details.setdefault("Model", str(run.session.get("model") or self.agent(run).model))
+        details["Connection"] = self.agent(run).label()
         if run.started:
             details["Ran for"] = minutes(time.monotonic() - run.started)
         if run.waits:
-            details["Waited for Gemini"] = (f"{run.waits} time{'s' if run.waits != 1 else ''}, {minutes(run.waited_s)} in all "
-                                            "(both models busy or rate-limited)")
+            who = {"chatgpt": "ChatGPT", "claude": "Claude"}.get(run.runtime_kind)
+            details[f"Waited for {who or 'Gemini'}"] = (f"{run.waits} time{'s' if run.waits != 1 else ''}, "
+                                                       f"{minutes(run.waited_s)} in all ({'busy' if who else 'both models busy'}"
+                                                       " or rate-limited)")
         details["Tool calls"] = str(run.tool_calls)
         if run.last_tool:
             details["Last tool call"] = run.last_tool
@@ -1460,8 +1479,8 @@ class RunManager:
             "parent_run_id": run.parent_run_id, "answer": answer, "notes": run.notes, "visuals": visuals,
             "evidence": evidence, "uncited_evidence": [e for e in run.evidence_ids if e not in cited],
             "data_mode": data_mode, "data_modes": modes,
-            "runtime": {"kind": self.runtime.kind, "label": self.runtime.label(), "model": run.session.get("model")
-                        or self.runtime.model, "session_id": run.session.get("session_id")},
+            "runtime": {"kind": self.agent(run).kind, "label": self.agent(run).label(), "model": run.session.get("model")
+                        or self.agent(run).model, "session_id": run.session.get("session_id")},
             "check": {"status": check_status, "summary": check_summary},
             "systems": None if run.choice is None else run.choice.chosen(),
             "steers": [public_steer(s) for s in run.steers if s["kind"] == "note"], "rejected_evidence": run.rejected,

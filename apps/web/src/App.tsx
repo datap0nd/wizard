@@ -27,8 +27,9 @@ import {cn} from './lib/utils';
 import {setSignIn} from './portalSignIn';
 import {autoSystems, choosable, conversationChoice, conversationOutput, withFiles} from './systems';
 import {wizardAnimation} from './wizard';
-import type {Attachment, Bootstrap, Cadence, ConversationSummary, EvidenceSummary, GeminiAccount, LocalFile, Output, PortalSignInState, RunEvent, RunView, Schedule, SteerReason,
+import type {Attachment, Bootstrap, Cadence, ConversationSummary, EvidenceSummary, GeminiAccount, LocalFile, ModelAccounts, Output, PortalSignInState, RunEvent, RunView, Schedule, SteerReason,
   SystemRequest, TimelineItem} from './types';
+import {needsSignIn} from './models';
 
 /** Make a PowerPoint under an analysis: the follow-up that turns it into a presentation (Gemini asks the storyline first). */
 const PRESENTATION_REQUEST = 'Turn this analysis into a PowerPoint presentation.';
@@ -202,8 +203,7 @@ export function App({compact = false}: {compact?: boolean}) {
   // A new install (owner, 13 Nov 2026: "When someone downloads wizard, there should be a quick setup"): the first time
   // Wizard opens on this PC with no Gemini sign-in yet, Quick setup opens by itself, once. It stays at the top of Settings.
   useEffect(() => {
-    const account = boot?.gemini_account;
-    if (!boot?.identity || !boot.settings_editable || !account?.needs_link || account.linked || account.link_note) return;
+    if (!boot?.identity || !boot.settings_editable || !needsSignIn(boot) || boot.gemini_account?.link_note) return;
     try {
       if (localStorage.getItem(SETUP)) return;
       localStorage.setItem(SETUP, 'shown');
@@ -379,8 +379,9 @@ export function App({compact = false}: {compact?: boolean}) {
 
   const runtime = boot.runtime!;
   const accountChanged = (account: GeminiAccount) => { setBoot(b => (b ? {...b, gemini_account: account} : b)); void loadBoot(); };
+  const modelsChanged = (models: ModelAccounts) => { setBoot(b => (b ? {...b, models} : b)); void loadBoot(); };
   const synthetic = (boot.data_modes ?? []).includes('SYNTHETIC');
-  const blocked = runtime.ready ? null : runtime.reason ?? 'Gemini is not available.';
+  const blocked = runtime.ready ? null : runtime.reason ?? 'The model is not available.';
   const title = conversations.find(c => c.id === currentId)?.title ?? (compact ? 'Ask Wizard' : 'New analysis');
   const conversation = (empty: React.ReactNode) => (
     <SystemsContext.Provider value={boot.systems ?? []}><SteerContext.Provider value={steerActions}>
@@ -408,7 +409,7 @@ export function App({compact = false}: {compact?: boolean}) {
     <ShareCaseDialog conversationId={currentId} open={sharing} onClose={() => setSharing(false)} />
     <LocalFilesDialog open={localOpen} onClose={() => setLocalOpen(false)} onPick={addLocal} />
     <DropZone onDrop={drop} disabled={!!blocked || files.length >= 5} />
-    <AccountDialog open={accountOpen} boot={boot} onClose={() => setAccountOpen(false)} onChanged={accountChanged} />
+    <AccountDialog open={accountOpen} boot={boot} onClose={() => setAccountOpen(false)} onChanged={accountChanged} onModels={modelsChanged} />
     {boot.settings_editable && <SettingsDialog open={settingsOpen} onClose={() => { setSettingsOpen(false); setSettingsSetup(false); }}
       onSaved={() => void loadBoot()} boot={boot} onAccount={accountChanged} setup={settingsSetup} />}
   </>;

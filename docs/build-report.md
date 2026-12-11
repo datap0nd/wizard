@@ -3,7 +3,41 @@
 The single running record the plan asks for: what is implemented, actual test output, operating mode and open
 decisions. Update it with every change that alters behaviour.
 
-## 2026-11-19 (latest) — A README for the people who use Wizard, with screenshots
+## 2026-12-11 (latest) — Sign in with ChatGPT and with Claude; each person chooses their model
+
+The owner: "Need to be able to sign in with chatgpt and claude. Please do it." and "allow people to select what model
+to use." ([decision](decisions/2026-12-11-chatgpt-and-claude-sign-ins.md)).
+
+- **Two new agent runtimes**, each under the person's own sign-in and over the same read-only tools:
+  `wizard_agent/chatgpt.py` (the ChatGPT sign-in the Codex CLI uses; `openai_oauth.py` holds the OAuth, with a
+  loopback listener on `localhost:1455` for a person's own PC and a pasted address otherwise) and
+  `wizard_agent/claude.py` (Anthropic's Python SDK on the Messages API: streaming, adaptive thinking, prompt caching,
+  refusal fallbacks; credentials are the Claude Console sign-in in `claude_oauth.py` or a pasted Anthropic API key).
+  Both steer, answer now, wait out rate limits with `model_wait`, and name chats.
+- **"Sign in with Claude" is the Claude Console sign-in** (API billing to that organisation), not a claude.ai plan:
+  Anthropic does not let other apps use the subscription sign-in. The Account page says so and offers an API key
+  beside it.
+- **`wizard_api/providers.py`**: who is signed in to what, the person's chosen provider and model (tables
+  `provider_links`, `model_choices`), and the runtime for a run. `RunManager` asks it per run, so two people on one
+  server can answer with different providers; a run keeps its runtime to the end. No fallback to another provider or
+  person: a missing sign-in is `chatgpt_signin_required` / `claude_signin_required`.
+- **API**: `GET/PUT /api/v1/account/models`; `POST /api/v1/account/chatgpt/link`, `.../link/complete`,
+  `DELETE /api/v1/account/chatgpt`; `POST /api/v1/account/claude/link`, `.../link/complete`,
+  `PUT /api/v1/account/claude/key`, `DELETE /api/v1/account/claude`. Bootstrap carries `models` and the person's own
+  runtime. Each link, key, sign-out and choice is audited. `/api/v1/ready` still reports the configured runtime.
+- **Web**: Your account has **Model** (provider and model), **Gemini**, **ChatGPT** and **Claude** sections; the
+  sidebar and the desktop panel ask for the chosen provider's sign-in, not always Gemini's; the Gemini quota ring
+  shows only when Gemini answers.
+- **Settings** (developer mode, Gemini model section): `WIZARD_MODEL_PROVIDERS` (which providers people may use;
+  `gemini` alone switches the others off), `WIZARD_CHATGPT_MODELS`, `WIZARD_CLAUDE_MODELS`.
+- **Dependencies**: `anthropic` 2.20.0 (with `httpx2`, `httpcore2`, `jiter`, `sniffio`, `docstring-parser`) in
+  `uv.lock` and the portable Windows lock (36 wheels, a new portable release tag). `lock_portable.py` judges
+  Windows-only requirements for the Windows target (run on Linux it had dropped pywin32). Starlette's test client now
+  uses `httpx2`; one session-cookie test sets its cookie accordingly. `redact()` also hides `sk-ant-…` keys and JWTs.
+- **Not verified live**: neither sign-in could be exercised against OpenAI or Anthropic from the build environment;
+  the tests use scripted servers. Checks run are listed in the commit and the release note for this change.
+
+## 2026-11-19 (later) — A README for the people who use Wizard, with screenshots
 
 The owner: "This readme on github is a bit bad. Add the UI of wizard working, make it simple for non-tech users.
 Include the setup there."

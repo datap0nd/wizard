@@ -6,6 +6,7 @@ import {ChatList} from './ChatList';
 import {Button} from './ui/button';
 import {Hint} from './ui/menu';
 import {WizardSprite} from './WizardSprite';
+import {answering, needsSignIn, signInWords} from '@/models';
 import type {Bootstrap, ConversationSummary} from '@/types';
 
 /** Top row of the compact view WizardBar shows under its button: the history, title, new question, full window,
@@ -15,7 +16,7 @@ export function QuickHeader({boot, title, conversationId, synthetic, history, on
   onAccount: () => void; onSettings?: () => void;
 }) {
   const account = boot.gemini_account;
-  const needsLink = !!account?.needs_link && !account.linked;
+  const needsLink = needsSignIn(boot);
   return (
     <header className="relative flex items-center gap-1.5 overflow-hidden border-b border-line bg-canvas px-3 py-2" data-testid="quick-header">
       <Hint text={history ? 'Hide your analyses' : 'Your analyses'}>
@@ -32,11 +33,11 @@ export function QuickHeader({boot, title, conversationId, synthetic, history, on
           className="grid size-8 place-items-center rounded-md text-ink-2 hover:bg-surface hover:text-ink [&_svg]:size-4"><Maximize2 /></a>
       </Hint>
       {onSettings && <Hint text="Settings and updates"><Button variant="ghost" size="icon-sm" onClick={onSettings} aria-label="Settings" data-testid="settings-button"><Settings /></Button></Hint>}
-      <Hint text={needsLink ? 'Link your Gemini account' : 'Your account'}>
+      <Hint text={needsLink ? signInWords(boot) : 'Your account'}>
         <button type="button" onClick={onAccount} aria-label="Your account" data-testid="account-button"
           className="relative grid size-8 place-items-center rounded-md text-ink-2 hover:bg-surface hover:text-ink">
           <UserRound className="size-4" />
-          <i className={cn('absolute right-1 top-1 size-2 rounded-full ring-2 ring-canvas', !account?.needs_link ? 'bg-slate-400' : account.linked ? 'bg-emerald-600' : 'bg-amber-500')} aria-hidden="true" />
+          <i className={cn('absolute right-1 top-1 size-2 rounded-full ring-2 ring-canvas', !account?.needs_link ? 'bg-slate-400' : !needsLink ? 'bg-emerald-600' : 'bg-amber-500')} aria-hidden="true" />
         </button>
       </Hint>
     </header>
@@ -45,7 +46,7 @@ export function QuickHeader({boot, title, conversationId, synthetic, history, on
 
 /** What the compact view shows before the first question. The wizard waves each time the panel opens (`greeting`). */
 export function QuickEmpty({boot, greeting = 0, onPick, onAccount}: {boot: Bootstrap; greeting?: number; onPick: (q: string) => void; onAccount: () => void}) {
-  const account = boot.gemini_account;
+  const provider = answering(boot);
   const [hello, setHello] = useState(true);
   useEffect(() => {
     setHello(true);
@@ -61,10 +62,12 @@ export function QuickEmpty({boot, greeting = 0, onPick, onAccount}: {boot: Boots
           <p className="mt-1 text-[13.5px] text-ink-2">Wizard answers from the company knowledge base and the approved data, and shows where every number comes from.</p>
         </div>
       </div>
-      {account?.needs_link && !account.linked && (
+      {needsSignIn(boot) && (
         <button type="button" onClick={onAccount} data-testid="link-prompt"
           className="mt-4 flex w-full items-center gap-2 rounded-xl border border-warn-line bg-warn-soft px-3 py-2.5 text-left text-[13px] text-ink">
-          <span className="flex-1"><strong>First, link your Gemini account.</strong> Wizard answers under your own company Google sign-in.</span>
+          <span className="flex-1">{provider && provider.id !== 'gemini'
+            ? <><strong>First, sign in with {provider.name}.</strong> Wizard answers under your own account.</>
+            : <><strong>First, link your Gemini account.</strong> Wizard answers under your own company Google sign-in.</>}</span>
           <ArrowRight className="size-4 shrink-0 text-warn" />
         </button>
       )}
