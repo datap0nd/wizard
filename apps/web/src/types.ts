@@ -3,7 +3,8 @@ import type {OrderEntry, OrderSource} from './sourceOrder';
 export type DataMode = 'SYNTHETIC' | 'DATED_APPROVED_SNAPSHOT' | 'LIVE' | 'LIVE_VERIFIED' | 'USER_PROVIDED';
 export type CheckStatus = 'CHECKED' | 'NOT_CHECKED' | 'DISCREPANCY';
 export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
-export type RuntimeKind = 'gemini-cli' | 'code-assist' | 'replay';
+export type RuntimeKind = 'gemini-cli' | 'code-assist' | 'replay' | 'chatgpt' | 'claude';
+export type ProviderId = 'gemini' | 'chatgpt' | 'claude';
 
 export interface Identity { id: string; name: string; email: string; role: string }
 
@@ -19,6 +20,30 @@ export interface GeminiAccount {
   link_note?: string | null;
   /** The local Owner: its email becomes the Google account it links. */
   adopts_google_email?: boolean;
+}
+
+/** One of the sign-ins whose model may answer (Account): who the person is signed in as, and the models it offers. */
+export interface ModelProvider {
+  id: ProviderId;
+  name: string;
+  signed_in: boolean;
+  /** The account signed in (an email, or "API key …abcd"); never a token. */
+  account: string | null;
+  /** The ChatGPT plan, or the Claude Console organisation and workspace. */
+  detail: string | null;
+  method: string | null;
+  models: string[];
+  /** The model chosen for this provider (its first one until the person chooses). */
+  model: string;
+}
+
+/** Whose model answers this person's questions, and the model they chose. */
+export interface ModelAccounts {
+  /** False in replay mode: one runtime, nothing to choose. */
+  enabled: boolean;
+  provider: ProviderId;
+  model: string;
+  providers: ModelProvider[];
 }
 
 export interface QuotaBucket {
@@ -47,8 +72,11 @@ export interface Bootstrap {
   suggestions: {story: string; question: string}[];
   identity?: Identity;
   /** steering: a note reaches Gemini while it works (otherwise a note stops the run and asks again). */
-  runtime?: {kind: RuntimeKind; label: string; model: string; ready: boolean; reason: string | null; steering?: boolean};
+  runtime?: {kind: RuntimeKind; label: string; model: string; ready: boolean; reason: string | null; steering?: boolean;
+    /** Why it is not ready, when a sign-in is missing: gemini_signin_required, chatgpt_signin_required... */
+    code?: string | null};
   gemini_account?: GeminiAccount;
+  models?: ModelAccounts;
   /** Dev mode: show full run diagnostics and the server log. */
   diagnostics?: boolean;
   data_modes?: DataMode[];

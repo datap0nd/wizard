@@ -52,3 +52,4 @@ Evidence**. A decision that changes repository rules also updates [AGENTS.md](..
 - [2026-11-13 Wizard checks the portals' sign-in before each answer, and turns yellow until the person signs in](2026-11-13-portal-sign-in-check.md)
 - [2026-11-16 The dashboards are read from the company GitHub, and mapped from scratch](2026-11-16-dashboards-on-github.md)
 - [2026-11-19 Developer mode: Tasks and the other developer settings behind a PIN](2026-11-19-developer-mode.md)
+- [2026-12-11 Sign in with ChatGPT and with Claude; each person chooses their model](2026-12-11-chatgpt-and-claude-sign-ins.md)

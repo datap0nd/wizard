@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "release_tag": "portable-cp313-win_amd64-7f1553f018182351341f",
-  "dependency_lock_sha256": "97e0acb9b4847c7e185888832edd2bf185e4e857c0c0bb3ef40a49009deed9c5",
+  "release_tag": "portable-cp313-win_amd64-319b9c685b71be9d170c",
+  "dependency_lock_sha256": "b3f138cd75d8e84ad89efeed90fdcf9dc5d982b7cc7ae8d657228cbf45cec101",
   "runtime_lock_sha256": "7e866984d7c4342fe669705360c208556351323c6d83785bfb6cee5874a1a798"
 }

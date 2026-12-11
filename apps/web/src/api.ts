@@ -1,7 +1,7 @@
 import type {BrainLive, BrainMap} from './brain';
 import type {CasePreview, CasePublished, SiteStatus} from './cases';
 import type {SavedExport} from './visualEnv';
-import type {Attachment, Bootstrap, Cadence, ConversationSummary, Evidence, GeminiAccount, GeminiQuota, LocalFile, Memory, Output, PortalCheck, PortalMapView, PortalStatus, PromptQueue, PromptSeparator, RecurringList, Report, RunRecord, SavedFile, Schedule, SettingsImported, SettingsSaved, SettingsTest, SettingsTestResult, SettingsView, SourceCatalog, SourceSummary, Steer, SteerReason, TasksView, UpdateInfo} from './types';
+import type {Attachment, Bootstrap, Cadence, ConversationSummary, Evidence, GeminiAccount, GeminiQuota, LocalFile, Memory, ModelAccounts, Output, PortalCheck, PortalMapView, PortalStatus, PromptQueue, PromptSeparator, ProviderId, RecurringList, Report, RunRecord, SavedFile, Schedule, SettingsImported, SettingsSaved, SettingsTest, SettingsTestResult, SettingsView, SourceCatalog, SourceSummary, Steer, SteerReason, TasksView, UpdateInfo} from './types';
 
 /** What a note to Wizard did: reached the running answer (steer), or became the next question (follow_up). */
 export interface SteerResult {
@@ -116,6 +116,14 @@ export const api = {
   linkStart: () => request<{authorize_url: string; state: string; instructions: string}>('/api/v1/account/gemini/link', {body: {}}),
   linkComplete: (state: string, code: string) => request<GeminiAccount>('/api/v1/account/gemini/link/complete', {body: {state, code}}),
   unlink: () => request<GeminiAccount>('/api/v1/account/gemini', {method: 'DELETE'}),
+  models: () => request<ModelAccounts>('/api/v1/account/models'),
+  chooseModel: (provider: ProviderId, model?: string) => request<ModelAccounts>('/api/v1/account/models', {method: 'PUT', body: {provider, model}}),
+  providerLinkStart: (provider: 'chatgpt' | 'claude') =>
+    request<{authorize_url: string; state: string; instructions: string; listening?: boolean}>(`/api/v1/account/${provider}/link`, {body: {}}),
+  providerLinkComplete: (provider: 'chatgpt' | 'claude', state: string, code: string) =>
+    request<ModelAccounts>(`/api/v1/account/${provider}/link/complete`, {body: {state, code}}),
+  providerUnlink: (provider: 'chatgpt' | 'claude') => request<ModelAccounts>(`/api/v1/account/${provider}`, {method: 'DELETE'}),
+  claudeKey: (key: string) => request<ModelAccounts>('/api/v1/account/claude/key', {method: 'PUT', body: {key}}),
   settings: () => request<SettingsView>('/api/v1/settings'),
   saveSettings: (values: Record<string, string | null>) => request<SettingsSaved>('/api/v1/settings', {method: 'PUT', body: {values}}),
   testSettings: (section: SettingsTest, values: Record<string, string | null>) =>

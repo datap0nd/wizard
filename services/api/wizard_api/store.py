@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS gemini_links(user_id TEXT PRIMARY KEY, google_email T
   method TEXT);
 CREATE TABLE IF NOT EXISTS oauth_pending(state TEXT PRIMARY KEY, user_id TEXT NOT NULL, verifier TEXT NOT NULL,
   created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS provider_links(user_id TEXT NOT NULL, provider TEXT NOT NULL, account TEXT, detail TEXT,
+  linked_at TEXT, method TEXT, PRIMARY KEY(user_id, provider));
+CREATE TABLE IF NOT EXISTS model_choices(user_id TEXT PRIMARY KEY, provider TEXT, models TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, run_id TEXT, user_id TEXT,
   category TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, conversation_id TEXT, run_id TEXT,
@@ -344,6 +347,34 @@ class Store:
                                    (state, user_id)).fetchall()
             self.db.execute("DELETE FROM oauth_pending WHERE state=?", (state,))
         return rows[0]["verifier"] if rows and rows[0]["created_at"] >= oldest else None
+
+    # ChatGPT and Claude sign-ins, and whose model answers -----------------------------------------------------------------
+    def save_provider_link(self, user_id: str, provider: str, account: str, detail: str, method: str) -> None:
+        """Who signed in (never a token: those are in the person's own secret store)."""
+        self._x("INSERT OR REPLACE INTO provider_links(user_id,provider,account,detail,linked_at,method) VALUES(?,?,?,?,?,?)",
+                (user_id, provider, account, detail, now(), method))
+
+    def provider_link(self, user_id: str, provider: str) -> dict[str, Any] | None:
+        rows = self._q("SELECT * FROM provider_links WHERE user_id=? AND provider=?", (user_id, provider))
+        return dict(rows[0]) if rows else None
+
+    def delete_provider_link(self, user_id: str, provider: str) -> None:
+        self._x("DELETE FROM provider_links WHERE user_id=? AND provider=?", (user_id, provider))
+
+    def model_choice(self, user_id: str) -> tuple[str | None, dict[str, str]]:
+        """The provider the person chose (None: not chosen) and the model they chose for each provider."""
+        rows = self._q("SELECT provider, models FROM model_choices WHERE user_id=?", (user_id,))
+        if not rows:
+            return None, {}
+        try:
+            models = json.loads(rows[0]["models"] or "{}")
+        except ValueError:
+            models = {}
+        return rows[0]["provider"], {str(k): str(v) for k, v in models.items()} if isinstance(models, dict) else {}
+
+    def save_model_choice(self, user_id: str, provider: str | None, models: dict[str, str]) -> None:
+        self._x("INSERT OR REPLACE INTO model_choices(user_id,provider,models) VALUES(?,?,?)",
+                (user_id, provider, json.dumps(models)))
 
     # Attached files ----------------------------------------------------------------------------------------------------
     def add_attachment(self, row: dict[str, Any]) -> None:

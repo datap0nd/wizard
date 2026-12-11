@@ -35,6 +35,13 @@ def test_forged_or_foreign_session_cookie_is_ignored(client):
     assert client.get("/api/v1/conversations").status_code == 401
 
 
+def set_session(client, value: str) -> None:
+    """Replace the session cookie: the test client's jar would otherwise keep the login's own cookie beside one set by
+    name, and send both."""
+    client.cookies.delete("wizard_session")
+    client.cookies.set("wizard_session", value)
+
+
 def test_a_session_in_use_is_renewed_so_an_open_wizard_is_not_signed_out(client):
     # The owner, 23 Oct: "your session expired, please refresh" in WizardBar, which has no refresh button. A page left
     # open for days keeps using its session; once it is an hour old, any request signs it again for session_hours.
@@ -43,19 +50,19 @@ def test_a_session_in_use_is_renewed_so_an_open_wizard_is_not_signed_out(client)
     login(client, "u-ceo")
     assert "wizard_session" not in client.get("/api/v1/conversations").headers.get("set-cookie", ""), "fresh: not re-signed"
     issued = time.time() - 11 * 3600  # an hour before the 12 h session would lapse
-    client.cookies.set("wizard_session", sign(settings.session_secret, "session",
-                                              {"u": "u-ceo", "iat": int(issued), "exp": int(issued + 12 * 3600)}))
+    set_session(client, sign(settings.session_secret, "session",
+                             {"u": "u-ceo", "iat": int(issued), "exp": int(issued + 12 * 3600)}))
     renewed = client.get("/api/v1/conversations")
     assert renewed.status_code == 200 and f"Max-Age={settings.session_hours * 3600}" in renewed.headers["set-cookie"]
     claims = verify(settings.session_secret, "session", renewed.cookies["wizard_session"])
     assert claims and claims["u"] == "u-ceo" and claims["exp"] > time.time() + 11.9 * 3600
     old = sign(settings.session_secret, "session", {"u": "u-ceo", "iat": int(issued), "exp": int(issued + 12 * 3600)})
-    client.cookies.set("wizard_session", old)
+    set_session(client, old)
     logout = client.post("/api/v1/session/logout", headers=HEADERS)
     assert "wizard_session=\"\"" in logout.headers["set-cookie"] or "Max-Age=0" in logout.headers["set-cookie"], \
         "signing out is not undone by a renewal"
-    client.cookies.set("wizard_session", sign(settings.session_secret, "session", {"u": "u-ceo", "iat": int(issued),
-                                                                                    "exp": int(time.time() - 1)}))
+    set_session(client, sign(settings.session_secret, "session", {"u": "u-ceo", "iat": int(issued),
+                                                                  "exp": int(time.time() - 1)}))
     assert client.get("/api/v1/conversations").status_code == 401, "a lapsed session is not renewed"
 
 
