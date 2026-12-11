@@ -1,10 +1,10 @@
-"""Claude runtime: Wizard's agent loop over Anthropic's Messages API, under the person's own Claude sign-in or API key.
+"""Claude API runtime: Wizard's agent loop over Anthropic's Messages API, under the person's own Anthropic API key.
 
-Requests go through Anthropic's own Python SDK (`anthropic`), which is imported only when Claude is used: a PC whose
-Application Control blocks one of the SDK's files loses Claude, not Wizard. The credential is the person's own, from
-"Sign in with Claude" (the Claude Console sign-in, claude_oauth.py) or an API key they pasted; both are billed to their
-Console organisation, never to a claude.ai plan. The SDK is given exactly that credential, so nothing in the service's
-environment (ANTHROPIC_API_KEY, a profile on disk) ever answers for someone else.
+For people whose organisation has Claude API usage. (People on a Claude plan answer through their own Claude Code
+instead: claude_code.py.) Requests go through Anthropic's own Python SDK (`anthropic`), which is imported only when it
+is used: a PC whose Application Control blocks one of the SDK's files loses this route, not Wizard. The credential is
+the API key the person pasted, billed to its Console organisation. The SDK is given exactly that key, so nothing in the
+service's environment (ANTHROPIC_API_KEY, a profile on disk) ever answers for someone else.
 
 Claude chooses every tool call; Wizard only runs them through the same registry, rights checks and evidence capture as
 every other runtime. Each step is streamed. Claude's thinking is adaptive and its blocks go back unchanged; history is
@@ -21,14 +21,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from . import claude_oauth, outbound
+from . import outbound
 from .prompting import TITLE_PROMPT, clean_title, system_prompt
 from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge
 from .secret_box import SecretBox
 
-API_BASE = claude_oauth.API_BASE
+API_BASE = "https://api.anthropic.com"
+API_KEYS_PAGE = "https://platform.claude.com/settings/keys"
 DEFAULT_MODEL = "claude-opus-5-5"
 # What the Account page offers; WIZARD_CLAUDE_MODELS replaces the list when Anthropic's models change.
 MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
@@ -77,105 +76,57 @@ def retry_delay(hint: float | None, attempt: int) -> float:
     return min(120.0, max(backoff, hint or 0.0)) * (1 + 0.2 * random.random())  # noqa: S311 - jitter
 
 
-@dataclass
-class Credential:
-    """The person's own way in: an API key, or the tokens of their Console sign-in."""
-    key: str | None = None
-    tokens: claude_oauth.Tokens | None = None
-
-
 class ClaudeRuntime:
     kind: RuntimeKind = "claude"
     steering = True  # Wizard runs the loop, so a note joins the conversation before the next step
 
     def __init__(self, model: str, secret_box: SecretBox, thinking: str = "high", api_base: str = API_BASE,
-                 transport: Any = None, oauth_transport: httpx.AsyncBaseTransport | None = None,
-                 proxy: str | None = None, max_steps: int = MAX_STEPS):
+                 transport: Any = None, proxy: str | None = None, max_steps: int = MAX_STEPS):
         self.model = model
         self.secret_box = secret_box
         self.effort = EFFORT.get(thinking, "medium")
         self.api_base = api_base
-        self.transport = transport              # the SDK's HTTP transport (httpx2), for tests
-        self.oauth_transport = oauth_transport  # the sign-in's (httpx), for tests
+        self.transport = transport  # the SDK's HTTP transport (httpx2), for tests
         self.proxy = proxy
         self.max_steps = max(MAX_STEPS, max_steps)
-        self._refreshing: dict[str, asyncio.Lock] = {}  # one refresh at a time per person
 
     def label(self) -> str:
         return f"Claude API · {self.model}"
 
     @staticmethod
-    def token_path(user_home: Path) -> Path:
-        return user_home / "secrets" / "claude_tokens.bin"
-
-    @staticmethod
     def key_path(user_home: Path) -> Path:
         return user_home / "secrets" / "anthropic_api_key.bin"
 
-    def credential(self, user_home: Path) -> Credential | None:
-        key = (self.secret_box.read(self.key_path(user_home)) or "").strip()
-        if key:
-            return Credential(key=key)
-        tokens = claude_oauth.Tokens.loads(self.secret_box.read(self.token_path(user_home)))
-        return Credential(tokens=tokens) if tokens else None
+    def credential(self, user_home: Path) -> str | None:
+        """The person's own API key, or None."""
+        return (self.secret_box.read(self.key_path(user_home)) or "").strip() or None
 
     async def readiness(self, user_home: Path, user_email: str) -> dict[str, Any]:
         if self.credential(user_home) is None:
-            return {"ready": False, "reason": "Sign in with Claude (or add an Anthropic API key) to ask questions.",
+            return {"ready": False, "reason": "Add your Anthropic API key in Your account to ask questions.",
                     "code": SIGNIN_CODE}
         try:
             import anthropic  # noqa: F401 - only checks that the SDK loads on this PC
         except Exception as error:  # noqa: BLE001 - a blocked file surfaces as ImportError or OSError
             return {"ready": False, "reason": f"Claude's library could not be loaded on this PC ({type(error).__name__}: "
-                                              f"{str(error)[:200]}). Choose Gemini or ChatGPT in Account."}
+                                              f"{str(error)[:200]}). Choose another model in Your account."}
         return {"ready": True, "reason": None}
 
-    async def _tokens_for(self, user_home: Path, force: bool = False) -> claude_oauth.Tokens:
-        """The person's own sign-in tokens, refreshed when the access token is about to expire (or was refused)."""
-        path = self.token_path(user_home)
-        async with self._refreshing.setdefault(str(path), asyncio.Lock()):
-            tokens = claude_oauth.Tokens.loads(self.secret_box.read(path))
-            if tokens is None:
-                raise AgentFailure(SIGNIN_CODE, "Sign in with Claude before asking questions.")
-            if tokens.fresh() and not force:
-                return tokens
-            http = (httpx.AsyncClient(timeout=30, transport=self.oauth_transport) if self.oauth_transport
-                    else await asyncio.to_thread(outbound.client, claude_oauth.TOKEN_ENDPOINT, override=self.proxy))
-            try:
-                async with http:
-                    tokens = await claude_oauth.refresh(http, tokens)
-            except claude_oauth.OAuthError as error:
-                raise AgentFailure(SIGNIN_CODE, error.message) from None
-            except httpx.HTTPError as error:
-                raise AgentFailure("network_error", outbound.explain(error, claude_oauth.TOKEN_ENDPOINT, self.proxy)) from None
-            self.secret_box.write(path, tokens.dumps())
-            return tokens
-
     async def _client(self, user_home: Path) -> tuple[Any, dict[str, Any]]:
-        """Anthropic's client for this person alone, and what every model request of theirs carries (their workspace).
-        The credential is given explicitly, so the SDK reads none from the environment or a profile on disk."""
+        """Anthropic's client for this person alone. The key is given explicitly, so the SDK reads none from the
+        environment or a profile on disk."""
         import anthropic
-        from anthropic.lib.credentials import AccessToken
 
-        credential = self.credential(user_home)
-        if credential is None:
-            raise AgentFailure(SIGNIN_CODE, "Sign in with Claude (or add an Anthropic API key) before asking questions.")
+        key = self.credential(user_home)
+        if key is None:
+            raise AgentFailure(SIGNIN_CODE, "Add your Anthropic API key in Your account before asking questions.")
         if self.transport is not None:
             http = anthropic.DefaultAsyncHttpxClient(transport=self.transport)
         else:
             proxy, _ = await asyncio.to_thread(outbound.proxy_for, self.api_base, self.proxy)
             http = anthropic.DefaultAsyncHttpxClient(verify=outbound.ssl_context(), proxy=proxy, trust_env=False)
-        common: dict[str, Any] = {"base_url": self.api_base, "http_client": http, "timeout": 600.0, "max_retries": 2}
-        if credential.key:
-            return anthropic.AsyncAnthropic(api_key=credential.key, **common), {}
-        runtime = self
-
-        async def signed_in(*, force_refresh: bool = False) -> Any:
-            tokens = await runtime._tokens_for(user_home, force=force_refresh)
-            return AccessToken(tokens.access_token, int(tokens.expires_at))
-
-        workspace = credential.tokens.workspace_id if credential.tokens else ""
-        return anthropic.AsyncAnthropic(credentials=signed_in, **common), ({"workspace_id": workspace} if workspace else {})
+        return anthropic.AsyncAnthropic(api_key=key, base_url=self.api_base, http_client=http, timeout=600.0,
+                                        max_retries=2), {}
 
     def _failure(self, error: Any) -> AgentFailure:
         """Anthropic's error as the person reads it."""
@@ -183,8 +134,8 @@ class ClaudeRuntime:
         said = _said(error, self.model)
         words = _error_words(error).lower()
         if isinstance(error, anthropic.AuthenticationError):
-            return AgentFailure(SIGNIN_CODE, "Anthropic no longer accepts your sign-in or API key. Sign in with Claude "
-                                             "again (Account).", said)
+            return AgentFailure(SIGNIN_CODE, "Anthropic no longer accepts your API key. Add a new one in Your "
+                                             "account.", said)
         if "credit balance" in words:
             return AgentFailure("model_quota", "Your Claude Console organisation has no API credits left. Add credits in "
                                                "the Console (Billing), then ask again.", said)
@@ -205,8 +156,6 @@ class ClaudeRuntime:
 
     def _network(self, error: Exception) -> AgentFailure:
         cause = error.__cause__ or error
-        if isinstance(cause, AgentFailure):  # the person's sign-in could not be refreshed: the SDK wraps what it raised
-            return cause
         route = outbound.describe(self.api_base, self.proxy)
         return AgentFailure("network_error",
                             f"Wizard could not reach api.anthropic.com. Route: {route}. If your network needs a different "
@@ -251,11 +200,8 @@ class ClaudeRuntime:
     async def run(self, request: AgentRequest, emit: Emit, tools: ToolBridge, cancelled: Any) -> None:
         import anthropic
         client, extra = await self._client(request.user_home)
-        credential = self.credential(request.user_home)
         try:
             async with client:
-                if credential and not credential.key:  # a sign-in that has run out is said before anything is sent
-                    await self._tokens_for(request.user_home)
                 await self._run(client, extra, request, emit, tools, cancelled)
         except anthropic.APIConnectionError as error:
             raise self._network(error) from None

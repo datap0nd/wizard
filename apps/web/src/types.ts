@@ -3,8 +3,10 @@ import type {OrderEntry, OrderSource} from './sourceOrder';
 export type DataMode = 'SYNTHETIC' | 'DATED_APPROVED_SNAPSHOT' | 'LIVE' | 'LIVE_VERIFIED' | 'USER_PROVIDED';
 export type CheckStatus = 'CHECKED' | 'NOT_CHECKED' | 'DISCREPANCY';
 export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
-export type RuntimeKind = 'gemini-cli' | 'code-assist' | 'replay' | 'chatgpt' | 'claude';
-export type ProviderId = 'gemini' | 'chatgpt' | 'claude';
+export type RuntimeKind = 'gemini-cli' | 'code-assist' | 'replay' | 'chatgpt' | 'claude' | 'claude-code';
+/** claude-code: the person's own installed Claude Code (how a Claude plan answers). claude: an Anthropic API key. */
+export type ProviderId = 'gemini' | 'chatgpt' | 'claude-code' | 'claude';
+export interface ModelOption { id: string; name: string }
 
 export interface Identity { id: string; name: string; email: string; role: string }
 
@@ -29,15 +31,21 @@ export interface ModelProvider {
   signed_in: boolean;
   /** The account signed in (an email, or "API key …abcd"); never a token. */
   account: string | null;
-  /** The ChatGPT plan, or the Claude Console organisation and workspace. */
+  /** The ChatGPT plan, or the Claude Code organisation and plan. */
   detail: string | null;
   method: string | null;
-  models: string[];
+  /** The provider's models, its default first; for ChatGPT, the account's own list once it has been read. */
+  models: ModelOption[];
   /** The model chosen for this provider (its first one until the person chooses). */
   model: string;
+  /** The person may type a model id the list does not have (every provider but Gemini). */
+  custom?: boolean;
+  /** Claude Code only: whether the program is installed on this PC. */
+  installed?: boolean;
+  /** ChatGPT only: whether the list is the account's own (read from OpenAI) or Wizard's built-in one. */
+  models_source?: 'account' | 'built-in';
 }
 
-/** Whose model answers this person's questions, and the model they chose. */
 export interface ModelAccounts {
   /** False in replay mode: one runtime, nothing to choose. */
   enabled: boolean;

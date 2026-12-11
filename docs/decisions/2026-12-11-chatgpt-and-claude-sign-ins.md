@@ -1,6 +1,9 @@
 # 2026-12-11 — Sign in with ChatGPT and with Claude; each person chooses their model
 
-**Owner:** project owner. **Status:** decided (11 December 2026).
+**Owner:** project owner. **Status:** decided (11 December 2026). **Amended the same day** by
+[Claude answers through the person's own Claude Code](2026-12-11-claude-code-and-account-models.md): the Claude Console
+sign-in below was removed after its first live trial, a Claude plan answers through the person's own Claude Code, and
+the ChatGPT models are read from the account.
 
 **Context.** Wizard answered with Gemini only, under each person's own company Google sign-in, and with one model for
 everyone (the in-app model picker was removed on 20 October 2026). The owner: "Need to be able to sign in with chatgpt

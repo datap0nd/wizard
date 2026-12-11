@@ -28,7 +28,7 @@ from .source_order import Entry as SourceEntry
 
 RUNTIMES = ("gemini-cli", "code-assist", "replay")
 # Whose model may answer: each person signs in to the ones they use and chooses one in Account (providers.py).
-MODEL_PROVIDERS = ("gemini", "chatgpt", "claude")
+MODEL_PROVIDERS = ("gemini", "chatgpt", "claude-code", "claude")
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
 # Saved by the in-app model picker, which was removed: ignored in this PC's settings layer.
 PICKER_KEYS = ("WIZARD_GEMINI_MODEL", "WIZARD_GEMINI_FALLBACK_MODEL")
@@ -75,11 +75,18 @@ class Settings:
     fallback_model: str | None = "gemini-3.1-pro-preview"
     thinking: str = "high"
     # The sign-ins people may answer with (WIZARD_MODEL_PROVIDERS): Gemini as configured above, ChatGPT (the person's own
-    # ChatGPT plan) and Claude (their own Claude Console sign-in or API key). A company that allows only some of them
-    # lists those. The models each offers in Account, the first being its default (WIZARD_CHATGPT_MODELS,
-    # WIZARD_CLAUDE_MODELS); Gemini offers the model above and its fallback.
+    # ChatGPT plan), Claude Code (the person's own installed and signed-in Claude Code, on their own PC: their Claude
+    # plan) and Claude (their own Anthropic API key). A company that allows only some of them lists those. The models
+    # each offers in Account, the first being its default (WIZARD_CHATGPT_MODELS when the account's own list cannot be
+    # read, WIZARD_CLAUDE_CODE_MODELS, WIZARD_CLAUDE_MODELS); Gemini offers the model above and its fallback. A person
+    # may also type another model id of their provider.
     model_providers: tuple[str, ...] = MODEL_PROVIDERS
-    chatgpt_models: tuple[str, ...] = ("gpt-5.5", "gpt-5.4", "gpt-5.4-mini")
+    chatgpt_models: tuple[str, ...] = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-5.5")
+    # Claude Code's own names for the newest model of each family; "default" leaves the choice to the person's plan.
+    claude_code_models: tuple[str, ...] = ("default", "fable", "opus", "sonnet", "haiku")
+    claude_code: str | None = None  # WIZARD_CLAUDE_CODE: the claude program, when it is not where its installers put it
+    # WIZARD_CODEX_CLIENT_VERSION: the Codex version named when asking OpenAI for an account's models (None: built in).
+    codex_client_version: str | None = None
     claude_models: tuple[str, ...] = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
     gemini_cli_js: str | None = None
     node: str | None = None
@@ -264,12 +271,17 @@ def load_settings(env: dict[str, str] | None = None, env_file: Path | None = Non
                               "by commas")
         settings.model_providers = listed_providers
     for key, field_name, listed in (("WIZARD_CHATGPT_MODELS", "chatgpt_models", get("WIZARD_CHATGPT_MODELS")),
+                                    ("WIZARD_CLAUDE_CODE_MODELS", "claude_code_models", get("WIZARD_CLAUDE_CODE_MODELS")),
                                     ("WIZARD_CLAUDE_MODELS", "claude_models", get("WIZARD_CLAUDE_MODELS"))):
         if listed is not None and listed.strip():
             models = tuple(dict.fromkeys(m.strip() for m in listed.split(",") if m.strip()))
             if not all(MODEL_ID.match(m) for m in models):
                 raise ConfigError(f"{key} is a list of model ids separated by commas (the first is the default)")
             setattr(settings, field_name, models)
+    settings.claude_code = get("WIZARD_CLAUDE_CODE")
+    settings.codex_client_version = get("WIZARD_CODEX_CLIENT_VERSION")
+    if settings.codex_client_version and not re.fullmatch(r"\d+\.\d+\.\d+", settings.codex_client_version):
+        raise ConfigError("WIZARD_CODEX_CLIENT_VERSION must be a version like 0.166.0")
     settings.gemini_cli_js = get("WIZARD_GEMINI_CLI_JS")
     settings.node = get("WIZARD_NODE")
     settings.gemini_fake_responses = get("WIZARD_GEMINI_FAKE_RESPONSES")

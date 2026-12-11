@@ -116,11 +116,12 @@ export const api = {
   linkStart: () => request<{authorize_url: string; state: string; instructions: string}>('/api/v1/account/gemini/link', {body: {}}),
   linkComplete: (state: string, code: string) => request<GeminiAccount>('/api/v1/account/gemini/link/complete', {body: {state, code}}),
   unlink: () => request<GeminiAccount>('/api/v1/account/gemini', {method: 'DELETE'}),
-  models: () => request<ModelAccounts>('/api/v1/account/models'),
+  /** fresh: ask the providers again now (the ChatGPT account's model list, whether Claude Code is signed in). */
+  models: (fresh = false) => request<ModelAccounts>(`/api/v1/account/models${fresh ? '?fresh=true' : ''}`),
   chooseModel: (provider: ProviderId, model?: string) => request<ModelAccounts>('/api/v1/account/models', {method: 'PUT', body: {provider, model}}),
-  providerLinkStart: (provider: 'chatgpt' | 'claude') =>
+  providerLinkStart: (provider: 'chatgpt') =>
     request<{authorize_url: string; state: string; instructions: string; listening?: boolean}>(`/api/v1/account/${provider}/link`, {body: {}}),
-  providerLinkComplete: (provider: 'chatgpt' | 'claude', state: string, code: string) =>
+  providerLinkComplete: (provider: 'chatgpt', state: string, code: string) =>
     request<ModelAccounts>(`/api/v1/account/${provider}/link/complete`, {body: {state, code}}),
   providerUnlink: (provider: 'chatgpt' | 'claude') => request<ModelAccounts>(`/api/v1/account/${provider}`, {method: 'DELETE'}),
   claudeKey: (key: string) => request<ModelAccounts>('/api/v1/account/claude/key', {method: 'PUT', body: {key}}),

@@ -21,7 +21,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from wizard_agent import claude_oauth, google_oauth, openai_oauth, outbound
+from wizard_agent import google_oauth, openai_oauth, outbound
 from wizard_agent.code_assist import CodeAssistRuntime, summarize_quota
 from wizard_agent.gemini_cli import GeminiCliConfig, GeminiCliRuntime, inherited_project, resolve_cli_js
 from wizard_agent.prompting import correction_question, recurring_question
@@ -251,7 +251,7 @@ class ApiKeyBody(Body):
 
 
 class ModelChoiceBody(Body):
-    provider: Literal["gemini", "chatgpt", "claude"]
+    provider: Literal["gemini", "chatgpt", "claude-code", "claude"]
     model: str | None = Field(default=None, min_length=1, max_length=100)
 
 
@@ -336,7 +336,7 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
                google_transport: httpx.AsyncBaseTransport | None = None,
                metronome_transport: httpx.BaseTransport | None = None,
                chatgpt_transport: httpx.AsyncBaseTransport | None = None,
-               claude_transport: Any = None, claude_oauth_transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+               claude_transport: Any = None, claude_code_env: dict[str, str] | None = None) -> FastAPI:
     settings = settings or load_settings()
     loaded_content = settings.content_dir
     knowledge_sync.mark_in_use(settings.data_dir, loaded_content)  # a sync never deletes what this service reads
@@ -409,11 +409,14 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
 
     configured = runtime is None
     runtime = runtime or build_runtime(settings, secret_box, registry.scopes())
-    # Whose model answers each person: Gemini (the runtime above), ChatGPT or Claude under their own sign-in.
+    # Whose model answers each person: Gemini (the runtime above), ChatGPT, their own Claude Code or an Anthropic API
+    # key. Claude Code is the sign-in of whoever runs this Wizard, so only the person at this PC is offered it.
+    has_owner = settings.install_mode or bool(settings.local_user_email)
     providers = Providers(settings, store, secret_box, runtime, gemini_for if configured else None,
                           lambda user_id: bool(store.link(user_id)) or cli_signed_in(user_id),
-                          chatgpt_transport=chatgpt_transport, claude_transport=claude_transport,
-                          claude_oauth_transport=claude_oauth_transport)
+                          at_own_pc=lambda user_id: has_owner and user_id == OWNER_ID,
+                          shim=[str(ROOT / "wizard_mcp_shim.py")], chatgpt_transport=chatgpt_transport,
+                          claude_transport=claude_transport, claude_code_env=claude_code_env)
     manager = RunManager(settings, store, registry, services, runtime)
     manager.pick = lambda identity: providers.runtime_for(identity.id)
     manager.task_board = task_board
@@ -614,6 +617,7 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
         store.touch_user(identity.id, identity.email, identity.name, identity.role)
         answers = providers.runtime_for(identity.id)  # the sign-in and model this person chose (Account)
         readiness = {"code": None, **await answers.readiness(settings.user_home(identity.id), identity.email)}
+        await providers.refresh(identity.id, models=False)
         modes = sorted({s.connector.data_mode for s in services.catalog.systems if identity.can_use_system(s.id)
                         and s.connector.status in ("SYNTHETIC_FIXTURE", "ROWS_VERIFIED")}
                        | ({"LIVE"} if services.postgres and identity.can_use_system("postgresql") else set())
@@ -1446,8 +1450,8 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
         return await account_status(identity)
 
     # Whose model answers: ChatGPT and Claude sign-ins, and the model the person chose ------------------------------------
-    def offered(provider: str) -> None:
-        if not providers.enabled or provider not in providers.listed:
+    def offered(provider: str, identity: Identity) -> None:
+        if not providers.enabled or provider not in providers.offered_to(identity.id):
             raise HTTPException(404, f"This Wizard does not offer {PROVIDER_NAMES[provider]}.")
 
     def own_account(identity: Identity, email: str, what: str) -> None:
@@ -1458,8 +1462,12 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
                                    "does not run questions under another person's account.", "email_mismatch")
 
     @app.get("/api/v1/account/models")
-    def model_accounts(request: Request) -> dict[str, Any]:
-        return providers.status(me(request).id)
+    async def model_accounts(request: Request, fresh: bool = False) -> dict[str, Any]:
+        """What Your account shows. Opening it brings it up to date: the ChatGPT account's own model list, and whether
+        Claude Code is installed and signed in on this PC (`fresh` asks again now instead of within the usual minutes)."""
+        identity = me(request)
+        await providers.refresh(identity.id, fresh)
+        return providers.status(identity.id)
 
     @app.put("/api/v1/account/models")
     def choose_model(request: Request, body: ModelChoiceBody) -> dict[str, Any]:
@@ -1495,6 +1503,7 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
         secret_box.write(providers.chatgpt().token_path(settings.user_home(identity.id)), tokens.dumps())
         store.save_provider_link(identity.id, "chatgpt", tokens.email, tokens.plan, "browser sign-in")
         providers.choose(identity.id, "chatgpt")  # the sign-in just made is the one that answers, until they choose
+        await providers.chatgpt().catalog(settings.user_home(identity.id), fresh=True)  # this account's own models
         store.audit(identity.id, "chatgpt:link")
 
     async def chatgpt_returned(code: str, state: str) -> tuple[bool, str]:
@@ -1516,7 +1525,7 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
     @app.post("/api/v1/account/chatgpt/link")
     async def chatgpt_link(request: Request) -> dict[str, Any]:
         identity = me(request)
-        offered("chatgpt")
+        offered("chatgpt", identity)
         url, state, verifier = openai_oauth.start_link()
         store.put_pending(state, identity.id, verifier, time.time())
         listening = listens and await chatgpt_callback.start()
@@ -1534,7 +1543,7 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
     @app.post("/api/v1/account/chatgpt/link/complete")
     async def chatgpt_link_complete(request: Request, body: PastedCodeBody) -> dict[str, Any]:
         identity = me(request)
-        offered("chatgpt")
+        offered("chatgpt", identity)
         code, state = openai_oauth.pasted_code(body.code)
         try:
             if not code or (state is not None and not hmac.compare_digest(state, body.state)):
@@ -1550,57 +1559,10 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
     def chatgpt_unlink(request: Request) -> dict[str, Any]:
         identity = me(request)
         secret_box.delete(providers.chatgpt().token_path(settings.user_home(identity.id)))
+        providers.chatgpt().catalog_path(settings.user_home(identity.id)).unlink(missing_ok=True)
         store.delete_provider_link(identity.id, "chatgpt")
         providers.forget(identity.id, "chatgpt")
         store.audit(identity.id, "chatgpt:unlink")
-        return providers.status(identity.id)
-
-    @app.post("/api/v1/account/claude/link")
-    def claude_link(request: Request) -> dict[str, Any]:
-        identity = me(request)
-        offered("claude")
-        url, state, verifier = claude_oauth.start_link()
-        store.put_pending(state, identity.id, verifier, time.time())
-        return {"authorize_url": url, "state": state,
-                "instructions": "Sign in to the Claude Console with your own account and choose the organisation and "
-                                "workspace to use. The Console then shows a code; paste it here. Wizard never sees your "
-                                "password. Usage is billed to that Console organisation, not to a claude.ai plan."}
-
-    @app.post("/api/v1/account/claude/link/complete")
-    async def claude_link_complete(request: Request, body: PastedCodeBody) -> dict[str, Any]:
-        identity = me(request)
-        offered("claude")
-        code, state = claude_oauth.pasted_code(body.code)
-        try:
-            if not code or (state is not None and not hmac.compare_digest(state, body.state)):
-                raise LinkRefused(400, "That code belongs to another sign-in attempt. Start the sign-in again and paste "
-                                       "the newest code the Console shows.", "wrong_state")
-            verifier = store.take_pending(body.state, identity.id, time.time() - 600)
-            if not verifier:
-                raise LinkRefused(400, "This sign-in attempt expired. Start it again.", "expired")
-            http = (httpx.AsyncClient(timeout=30, transport=claude_oauth_transport) if claude_oauth_transport
-                    else await asyncio.to_thread(outbound.client, claude_oauth.TOKEN_ENDPOINT, override=settings.proxy))
-            try:
-                async with http:
-                    tokens = await claude_oauth.exchange_code(http, code, body.state, verifier)
-            except claude_oauth.OAuthError as error:
-                raise LinkRefused(400, error.message, error.code) from None
-            except httpx.HTTPError as error:
-                message = outbound.explain(error, claude_oauth.TOKEN_ENDPOINT, settings.proxy)
-                log.warning("claude sign-in: %s", message)
-                raise LinkRefused(502, message, "network_error") from None
-            own_account(identity, tokens.email, "Claude")
-        except LinkRefused as refused:
-            store.audit(identity.id, "claude:link", outcome=refused.outcome)
-            raise HTTPException(refused.status, refused.message) from None
-        home = settings.user_home(identity.id)
-        claude = providers.claude()
-        secret_box.write(claude.token_path(home), tokens.dumps())
-        secret_box.delete(claude.key_path(home))  # one way in at a time: the sign-in replaces a key
-        detail = " · ".join(part for part in (tokens.organization, tokens.workspace) if part)
-        store.save_provider_link(identity.id, "claude", tokens.email, detail, "Console sign-in")
-        providers.choose(identity.id, "claude")
-        store.audit(identity.id, "claude:link")
         return providers.status(identity.id)
 
     @app.put("/api/v1/account/claude/key")
@@ -1608,17 +1570,17 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
         """The person's own Anthropic API key, as the other way in. Anthropic is asked whether it accepts the key before
         it is kept; the key is stored in the person's secret store and never shown again."""
         identity = me(request)
-        offered("claude")
+        offered("claude", identity)
         home = settings.user_home(identity.id)
         claude = providers.claude()
-        before = (secret_box.read(claude.key_path(home)), secret_box.read(claude.token_path(home)))
+        before = secret_box.read(claude.key_path(home))
         secret_box.write(claude.key_path(home), body.key)
         try:
             await claude.check(home)
         except AgentFailure as failure:
             # Not kept: what was there before stays as it was.
-            if before[0]:
-                secret_box.write(claude.key_path(home), before[0])
+            if before:
+                secret_box.write(claude.key_path(home), before)
             else:
                 secret_box.delete(claude.key_path(home))
             store.audit(identity.id, "claude:key", outcome=failure.code)
@@ -1626,8 +1588,6 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
                 raise HTTPException(502, failure.message) from None
             raise HTTPException(400, "Anthropic did not accept that API key. Copy it again from the Claude Console "
                                      "(Settings → API keys).") from None
-        if before[1]:
-            secret_box.delete(claude.token_path(home))  # one way in at a time: the key replaces a sign-in
         store.save_provider_link(identity.id, "claude", f"API key …{body.key[-4:]}", "", "API key")
         providers.choose(identity.id, "claude")
         store.audit(identity.id, "claude:key")
@@ -1638,7 +1598,6 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
         identity = me(request)
         home = settings.user_home(identity.id)
         claude = providers.claude()
-        secret_box.delete(claude.token_path(home))
         secret_box.delete(claude.key_path(home))
         store.delete_provider_link(identity.id, "claude")
         providers.forget(identity.id, "claude")

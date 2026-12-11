@@ -2014,16 +2014,39 @@
     "/api/v1/account/models": {
       "get": {
         "summary": "Model Accounts",
+        "description": "What Your account shows. Opening it brings it up to date: the ChatGPT account's own model list, and whether\nClaude Code is installed and signed in on this PC (`fresh` asks again now instead of within the usual minutes).",
         "operationId": "model_accounts_api_v1_account_models_get",
+        "parameters": [
+          {
+            "name": "fresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Fresh"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Model Accounts Api V1 Account Models Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -2034,14 +2057,14 @@
         "summary": "Choose Model",
         "operationId": "choose_model_api_v1_account_models_put",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ModelChoiceBody"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -2049,8 +2072,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Choose Model Api V1 Account Models Put"
                 }
               }
@@ -2142,66 +2165,6 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Chatgpt Unlink Api V1 Account Chatgpt Delete"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/account/claude/link": {
-      "post": {
-        "summary": "Claude Link",
-        "operationId": "claude_link_api_v1_account_claude_link_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Claude Link Api V1 Account Claude Link Post"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/account/claude/link/complete": {
-      "post": {
-        "summary": "Claude Link Complete",
-        "operationId": "claude_link_complete_api_v1_account_claude_link_complete_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PastedCodeBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Claude Link Complete Api V1 Account Claude Link Complete Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -3902,6 +3865,7 @@
             "enum": [
               "gemini",
               "chatgpt",
+              "claude-code",
               "claude"
             ],
             "title": "Provider"

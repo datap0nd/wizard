@@ -60,6 +60,10 @@ jobs:
           echo '{"name":"wizard-dev-tools","private":true}' > .tools/package.json
           npm --prefix .tools install --no-audit --no-fund @google/gemini-cli@0.62.0
 
+      # The real Claude Code, asked through a scripted model on a loopback port with a dummy key: no sign-in, no usage.
+      - name: Pinned Claude Code for offline scripted-model tests
+        run: npm --prefix .tools install --no-audit --no-fund @anthropic-ai/claude-code@2.1.345
+
       - name: Verify all layers (fail closed; live parity cannot run here)
         run: bash scripts/verify_all.sh --allow-blocked=live-parity
 
