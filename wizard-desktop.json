@@ -1,0 +1,7 @@
+{
+  "version": "1.0.256.0",
+  "commit": "58bf3e48ef0de5e358ca13b196bc888b91ab5544",
+  "installer": "WizardSetup.exe",
+  "installer_sha256": "e4d41af26859c4d7f0885e895458d515f17a3b471e70d006589100e8bf225267",
+  "size": 50120462
+}
