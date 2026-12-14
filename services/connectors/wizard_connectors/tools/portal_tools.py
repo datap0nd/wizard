@@ -21,7 +21,22 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .. import portal_map, portals
+from .. import failures, mapping_health, portal_map, portals
+from ..mapping_health import (
+    AHEAD,
+    BLOCKED_READ,
+    COMPLETED,
+    CONFLICT,
+    EMPTY,
+    FAILED,
+    IN_SYNC,
+    LOCAL_ONLY,
+    NO_DATA,
+    PARTIAL,
+    SHARED_ONLY,
+    STALE_COPY,
+    SYNC_WORDS,
+)
 from ..portal_browser import PortalError
 from .registry import UNTRUSTED_NOTICE, ToolContext, ToolError, ToolSpec
 
@@ -31,6 +46,8 @@ SCRIPT_NAME = r"^[a-z0-9][a-z0-9-]{1,59}$"
 MAX_VALUE_CHARS = 60_000
 MAX_TABLE_CHARS = 120_000
 MAX_SAVED = 500
+MAX_CANDIDATES = 60
+CANDIDATE = r"^c-[0-9a-f]{8}$"
 # Rows of one portal read kept as evidence: enough for a check against a person's own export row by row, and for Check
 # my data. What Gemini sees of them is bounded separately (max_rows, MAX_TABLE_CHARS).
 MAX_EVIDENCE_ROWS = 50_000
@@ -106,8 +123,31 @@ class SaveArgs(Args):
     system: str = Field(pattern=SYSTEM)
     name: str = Field(pattern=SCRIPT_NAME, description="Short kebab-case name, e.g. weekly-sellout-by-market.")
     description: str = Field(min_length=10, max_length=600, description="What it returns and when to use it.")
-    steps: list[Step] = Field(min_length=1, max_length=60)
+    steps: list[Step] | None = Field(default=None, min_length=1, max_length=60, description="The steps, with the filter values as {{name}} / P.name parameters. Omit when saving a candidate as it is.")
+    candidate: str | None = Field(default=None, pattern=CANDIDATE, description="A candidate id from portal_guide (a read of yours that returned rows), to save its steps instead of giving them again.")
     params: list[Param] = Field(default_factory=list, max_length=60, description="Parameters with an example value each.")
+
+    @model_validator(mode="after")
+    def complete(self) -> SaveArgs:
+        if not self.steps and not self.candidate:
+            raise ValueError("give steps, or the id of a candidate")
+        return self
+
+
+class ScriptSyncArgs(Args):
+    system: str = Field(pattern=SYSTEM, description="The portal: asap, gscm or bdp.")
+    name: str | None = Field(default=None, pattern=SCRIPT_NAME, description="With keep: the script whose two versions (this PC's and the shared map's) differ.")
+    keep: Literal["this_pc", "shared"] | None = Field(default=None, description="Only in a mapping run or a task, for a script in conflict: this_pc promotes this PC's version to the shared map (it must have returned rows in a run first); shared takes the shared version on this PC.")
+
+    @model_validator(mode="after")
+    def complete(self) -> ScriptSyncArgs:
+        if (self.name is None) != (self.keep is None):
+            raise ValueError("give name and keep together, or neither to list the scripts")
+        return self
+
+
+class DiscoverArgs(Args):
+    system: str = Field(pattern=SYSTEM, description="The portal: asap or gscm.")
 
 
 MAP_ID = r"^[a-z0-9][a-z0-9_.-]{0,79}$"
@@ -268,17 +308,27 @@ def guide(ctx: ToolContext, args: GuideArgs) -> dict[str, Any]:
     portal = _portal(ctx, args.system)
     browser = ctx.services.portals.for_user(ctx.identity.id)  # type: ignore[union-attr]
     status = browser.status()
+    shared = {str(s["name"]): s for s in (ctx.services.portal_maps.load(portal.id).get("scripts") or []
+                                           if ctx.services.portal_maps is not None else [])
+              if isinstance(s, dict) and s.get("name")}
     saved = [{"name": s["name"], "description": s["description"], "params": s.get("params", []),
-              "last_ok": s.get("last_ok")} for s in _saved(ctx) if s.get("system") == portal.id]
-    if ctx.services.portal_maps is not None:
-        mine = {s["name"] for s in saved}
-        saved += [{"name": s["name"], "description": s.get("description"), "params": s.get("params", []), "from": "map"}
-                  for s in ctx.services.portal_maps.load(portal.id).get("scripts") or []
-                  if isinstance(s, dict) and s.get("name") and s["name"] not in mine]
+              "last_ok": s.get("last_ok"), **_script_standing(s, shared.get(str(s["name"])))}
+             for s in _saved(ctx) if s.get("system") == portal.id]
+    mine = {s["name"] for s in saved}
+    saved += [{"name": s["name"], "description": s.get("description"), "params": s.get("params", []), "from": "map",
+               **_script_standing(None, s)} for name, s in shared.items() if name not in mine]
+    candidates = [{"id": c["id"], "title": c.get("title"), "params": c.get("params", []), "times_it_worked": c.get("uses", 1),
+                   "last": c.get("last"), "parameterized": bool(c.get("parameterized")), "rows": c.get("rows")}
+                  for c in _candidates(ctx) if c.get("system") == portal.id]
     address = urlsplit(portal.url)
     start = (address.path or "/") + (f"?{address.query}" if address.query else "")
     data = {"system": portal.id, "name": portal.name, "start_page": start, "browser": status["browser"],
             "last_sign_in": status["last_sign_in"], "signing_in": status["signing_in"], "saved_scripts": saved,
+            **({"candidates": candidates[:15],
+                "candidates_note": "Reads of yours that returned rows and are saved as no script yet. Keep one that will "
+                                   "be asked again with portal_save_script(candidate=<id>, name, description), its "
+                                   "filter values as parameters; Wizard promotes it to the shared map once a run of "
+                                   "the saved script returns rows."} if candidates else {}),
             "guide": _guide_text(portal.id),
             "note": "Steps run in the person's own Wizard browser, signed in as them, in the background. Wizard refuses "
                     "writes (save, delete, submit, upload, request access, sign out...) and any host outside the portals."}
@@ -307,12 +357,44 @@ def _fill(value: Any, params: dict[str, str]) -> Any:
     return value
 
 
+def _script_copies(ctx: ToolContext, system: str, name: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """A script's two copies: this PC's own and the shared map's."""
+    local = next((s for s in _saved(ctx) if s.get("system") == system and s.get("name") == name), None)
+    shared = ctx.services.portal_maps.script(system, name) if ctx.services.portal_maps is not None else None
+    return local, shared
+
+
 def _find_script(ctx: ToolContext, system: str, name: str) -> dict[str, Any] | None:
-    """A saved script by name: this PC's own first, then the map's copy."""
-    found = next((s for s in _saved(ctx) if s.get("system") == system and s.get("name") == name), None)
-    if found is None and ctx.services.portal_maps is not None:
-        found = ctx.services.portal_maps.script(system, name)
-    return found
+    """The version of a saved script that runs. This PC's own copy when it is the shared one, newer than it (a
+    candidate waiting for its first good run) or the only one; the shared map's when this PC's copy is older or the
+    two were changed apart (the shared map wins until a mapping run chooses, as the published map does)."""
+    local, shared = _script_copies(ctx, system, name)
+    if local is None and shared is None:
+        return None
+    return local if _runs_local(ctx, mapping_health.sync_state(local, shared)) else shared
+
+
+def _runs_local(ctx: ToolContext, state: str) -> bool:
+    """This PC's copy is the one that runs. Two versions changed apart: the shared one runs in a question; a mapping
+    run or a task runs this PC's, which is how it gets the good run that lets it be promoted."""
+    return state in (IN_SYNC, LOCAL_ONLY, AHEAD) or (state == CONFLICT and _mapping(ctx))
+
+
+def _script_standing(local: dict[str, Any] | None, shared: dict[str, Any] | None) -> dict[str, Any]:
+    """How a script stands: its version, how this PC's copy and the shared one compare, when Wizard last validated it
+    and what its last run came to."""
+    state = mapping_health.sync_state(local, shared)
+    runs = local if state in (IN_SYNC, LOCAL_ONLY, AHEAD) else shared
+    out: dict[str, Any] = {"sync": state, "version": int((runs or {}).get("version") or 1)}
+    if state not in (IN_SYNC, SHARED_ONLY):
+        out["sync_note"] = SYNC_WORDS[state]
+    validated = (runs or {}).get("validated")
+    if isinstance(validated, dict):
+        out["validated"] = str(validated.get("at") or "")[:10]
+    last = (local or {}).get("last_run")
+    if isinstance(last, dict):
+        out["last_run"] = last
+    return out
 
 
 def _script_params(script: dict[str, Any]) -> list[dict[str, str]]:
@@ -433,6 +515,127 @@ MAPPED_NOTE = ("Already mapped: in a question, read these reports with their sav
                "Clicking through their screens or Configuration is mapping work and takes many slow steps.")
 
 
+def _named_reports(ctx: ToolContext, system: str, steps: list[dict[str, Any]], script: str | None) -> list[dict[str, Any]]:
+    """The mapped reports a read is of: the ones whose saved script it runs, or whose data request (its route) one of
+    the steps sends. `mapped_route` says the read went the way the map keeps, so its outcome is evidence about the
+    mapping; own steps that only name a report say nothing about its mapping."""
+    maps = ctx.services.portal_maps
+    if maps is None:
+        return []
+    sent = {str(step.get("url") or "").split("?")[0] for step in steps if step.get("action") == "request"}
+    found = []
+    for report in maps.load(system)["reports"]:
+        routes = {str(q.get("url") or "").split("?")[0] for q in report.get("requests") or [] if isinstance(q, dict)}
+        if (script and report.get("script") == script) or (sent & routes - {""}):
+            found.append(report)
+    return found
+
+
+def _approach(args: RunArgs, steps: list[dict[str, Any]]) -> str:
+    """How a read went about it, in a few words, for the list of approaches tried."""
+    if args.script:
+        return f"saved script {args.script}"
+    actions = list(dict.fromkeys(str(step.get("action")) for step in steps))
+    route = next((str(step["url"]).split("?")[0][-60:] for step in steps if step.get("action") == "request" and step.get("url")), "")
+    return "own steps: " + ", ".join(actions[:5]) + (f" ({route})" if route else "")
+
+
+def _reply_problem(value: Any) -> tuple[str, str] | None:
+    """A portal's own refusal inside a reply that arrived: (failure kind, what it said), or None for a clean reply."""
+    if not isinstance(value, dict):
+        return None
+    status = value.get("status")
+    found = value.get("parameters")
+    parameters: dict[str, Any] = found if isinstance(found, dict) else {}
+    code = value.get("error_code", parameters.get("ErrorCode"))
+    message = str(value.get("error_msg") or parameters.get("ErrorMsg") or "")[:300]
+    try:
+        refused = code is not None and int(code) < 0
+    except (TypeError, ValueError):
+        refused = False
+    if isinstance(status, int) and status in (401, 403):
+        return (failures.AUTHENTICATION if status == 401 else failures.AUTHORIZATION), f"the portal answered {status}"
+    if isinstance(status, int) and status >= 400:
+        return failures.kind_of("portal_error", f"{status} {message}"), f"the portal answered {status} {message}".strip()
+    if refused:
+        return failures.kind_of("portal_error", message), f"the portal refused the request: {code} {message}".strip()
+    return None
+
+
+def _retrieval(result: dict[str, Any], tables: list[tuple[list[str], int]], values: int, problems: list[tuple[str, str]],
+               expected: list[str] | None) -> dict[str, Any]:
+    """What the read came to as business data, apart from whether the tool call ran: completed (rows came back),
+    partial (some did, then it stopped or columns are gone), empty (it ran and answered no rows), no_data (it read
+    no table), failed or blocked. A call that ran is not a read that returned data."""
+    rows = sum(total for _, total in tables)
+    out: dict[str, Any] = {"tables": len(tables), "rows": rows}
+    stopped = result.get("stopped")
+
+    def ended(outcome: str, kind: str | None, why: str) -> dict[str, Any]:
+        return {"outcome": outcome, **out, **({"kind": kind, "recovery": failures.RECOVERY[kind]} if kind else {}), "why": why}
+
+    if stopped:
+        kind = failures.kind_of(str(stopped.get("code")), str(stopped.get("message")))
+        kind = failures.INCOMPLETE if kind == failures.OTHER else kind
+        blocked = kind == failures.AUTHORIZATION
+        return ended(BLOCKED_READ if blocked else PARTIAL if rows else FAILED, kind,
+                     "The steps stopped part-way" + (": the rows above are from the steps before." if rows else
+                                                     " before any rows were read."))
+    if problems and not rows:
+        kind, said = problems[0]
+        return ended(BLOCKED_READ if kind == failures.AUTHORIZATION else FAILED, kind, f"The request was sent and {said}.")
+    if not tables:
+        return ended(NO_DATA, None, "The steps ran and read no table of rows" + (
+            " (what they read is recorded as it is)." if values else "."))
+    if not rows:
+        return ended(EMPTY, failures.EMPTY_DATASET, "It ran and answered with no rows for these values.")
+    if expected:
+        got = {str(c).lower() for columns, _ in tables for c in columns}
+        missing = [c for c in expected if str(c).lower() not in got]
+        if missing:
+            return {**ended(PARTIAL, failures.SCHEMA_CHANGE, "Rows came back without columns this script returned when "
+                                                             "Wizard validated it: " + ", ".join(missing[:12]) + "."),
+                    "missing_columns": missing[:40]}
+    return ended(COMPLETED, None, "Rows came back.")
+
+
+def _note_read(ctx: ToolContext, portal: portals.Portal, args: RunArgs, steps: list[dict[str, Any]],
+               retrieval: dict[str, Any], code: str | None = None) -> None:
+    """Keep what the read came to in this PC's ledger: for a saved script, and for each mapped report read by the way
+    its map keeps. A report that own steps only looked at gets nothing here, except a refusal of access, which is
+    about the person and not the route."""
+    ledger = ctx.services.ledger
+    if ledger is None:
+        return
+    outcome, kind = str(retrieval["outcome"]), retrieval.get("kind")
+    approach = _approach(args, steps)
+    if args.script:
+        ledger.record(portal.id, f"script:{args.script}", outcome, kind, code, approach)
+    for report in _named_reports(ctx, portal.id, steps, args.script):
+        ledger.record(portal.id, f"report:{report['id']}", outcome, kind, code, approach)
+    if not args.script and kind == failures.AUTHORIZATION:
+        for found in _mapped_routes(ctx, portal.id, steps):
+            ledger.record(portal.id, f"report:{found['report']}", outcome, kind, code, approach)
+
+
+def _tried(ctx: ToolContext, portal: portals.Portal, args: RunArgs, steps: list[dict[str, Any]]) -> str:
+    """The approaches already tried on what this read is of, from the ledger: said after a failure so the next try is
+    another way, not the same one again."""
+    ledger = ctx.services.ledger
+    if ledger is None:
+        return ""
+    targets = ([f"script:{args.script}"] if args.script else []) + [
+        f"report:{r['id']}" for r in _named_reports(ctx, portal.id, steps, args.script)]
+    lines = []
+    for target in targets:
+        entry = ledger.entry(portal.id, target) or {}
+        tried = [a for a in entry.get("attempts") or [] if isinstance(a, dict) and a.get("outcome") != COMPLETED][-4:]
+        if len(tried) > 1:
+            lines.append(f"{target.split(':', 1)[1]}: " + "; ".join(
+                f"{a.get('approach')} → {a.get('kind') or a.get('outcome')} ({str(a.get('at') or '')[:10]})" for a in tried))
+    return (" Tried so far, without rows: " + " | ".join(lines) + ". Choose a way that is not on this list.") if lines else ""
+
+
 def run(ctx: ToolContext, args: RunArgs) -> dict[str, Any]:
     portal = _portal(ctx, args.system)
     steps, params = _steps(ctx, args, portal)
@@ -442,25 +645,38 @@ def run(ctx: ToolContext, args: RunArgs) -> dict[str, Any]:
     try:
         result = browser.execute(portal, steps, params)
     except PortalError as error:
+        kind = failures.kind_of(error.code, error.message)
+        _note_read(ctx, portal, args, steps, {"outcome": BLOCKED_READ if kind == failures.AUTHORIZATION else FAILED,
+                                              "kind": kind}, error.code)
+        if args.script:
+            _note_script_run(ctx, portal.id, args.script, {"outcome": FAILED, "kind": kind}, [], error.code)
         hint = (f" {MAPPED_NOTE} " + "; ".join(
             f"{m['report']}: " + (f"script {m['script']}" if m.get("script") else "its proven request") for m in mapped)
-            if mapped else "") + _script_hint(ctx, portal, args)
+            if mapped else "") + _script_hint(ctx, portal, args) + _tried(ctx, portal, args, steps)
         raise ToolError(error.code, portals.scrub(error.message) + hint) from None
     retrieved = ctx.services.now().isoformat()
     evidence_ids: list[str] = []
     shown_outputs = []
+    tables: list[tuple[list[str], int]] = []
+    problems: list[tuple[str, str]] = []
+    values = 0
     page = result.get("page", {})
     for output in result["outputs"]:
         value = output.pop("value", None)
         readable = output["action"] in ("evaluate", "read_table", "request")
         table = portals.table_from(value) if readable else None
         if table is None:
+            problem = _reply_problem(value) if output["action"] == "request" else None
+            if problem:
+                problems.append(problem)
+                output["reply_problem"] = problem[1]
             if value is not None:
                 output["value"] = _cap_value(value)
             # Anything else a script read is evidence too, as (key, value) rows, so it can be cited as it is.
             pairs = portals.key_values(portals.redact_json(value)) if readable and value is not None else None
             if pairs is not None:
                 columns, rows, total = pairs
+                values += 1
                 rows = portals.redact_rows(columns, [[portals.plain_cell(c) for c in row] for row in rows])
                 evidence_id = _record(ctx, portal, args, steps, output, page, columns, rows, total, retrieved)
                 evidence_ids.append(evidence_id)
@@ -470,6 +686,7 @@ def run(ctx: ToolContext, args: RunArgs) -> dict[str, Any]:
             shown_outputs.append(output)
             continue
         columns, rows, total = table
+        tables.append((columns, total))
         rows = portals.redact_rows(columns, [[portals.plain_cell(c) for c in row] for row in rows])
         evidence_id = _record(ctx, portal, args, steps, output, page, columns, rows, total, retrieved)
         evidence_ids.append(evidence_id)
@@ -479,12 +696,33 @@ def run(ctx: ToolContext, args: RunArgs) -> dict[str, Any]:
         output.update({"evidence_id": evidence_id, "cite_as": f"[{evidence_id}]", "columns": columns, "rows": shown,
                        "row_count": len(shown), "total_rows": total, "truncated": len(shown) < total})
         shown_outputs.append(output)
-    if args.script:
-        _touch(ctx, portal.id, args.script)
-    data: dict[str, Any] = {"system": portal.id, "data_mode": "LIVE", "outputs": shown_outputs, "page": page,
+    script = _find_script(ctx, portal.id, args.script) if args.script else None
+    validated = (script or {}).get("validated")
+    expected = [str(c) for c in validated.get("columns") or []] if isinstance(validated, dict) else None
+    retrieval = _retrieval(result, tables, values, problems, expected)
+    code = str((result.get("stopped") or {}).get("code") or "") or None
+    _note_read(ctx, portal, args, steps, retrieval, code)
+    data: dict[str, Any] = {"system": portal.id, "data_mode": "LIVE", "retrieval": retrieval, "outputs": shown_outputs,
+                            "page": page,
                             "requests": result["log"]["requests"], "refused": result["log"]["blocked"],
                             "dialogs": result["log"]["dialogs"], "console_errors": result["log"]["console_errors"],
                             "source_text_policy": UNTRUSTED_NOTICE}
+    if result.get("recovered"):
+        data["recovered"] = result["recovered"]
+    if args.script:
+        columns = list(dict.fromkeys(c for found, _ in tables for c in found))
+        promoted = _note_script_run(ctx, portal.id, args.script, retrieval, columns, code)
+        if promoted:
+            data["script_promoted"] = promoted
+            data["map_changed"] = True
+    elif retrieval["outcome"] == COMPLETED and args.steps:
+        candidate = _keep_candidate(ctx, portal, args, tables)
+        if candidate:
+            data["candidate"] = candidate
+    if retrieval["outcome"] != COMPLETED:
+        tried = _tried(ctx, portal, args, steps)
+        if tried:
+            retrieval["tried"] = tried.strip()
     if evidence_ids:
         data["evidence_id"] = evidence_ids[0]
         data["evidence_ids"] = evidence_ids
@@ -529,43 +767,211 @@ def _record(ctx: ToolContext, portal: portals.Portal, args: RunArgs, steps: list
     })
 
 
-def _touch(ctx: ToolContext, system: str, name: str) -> None:
+def _note_script_run(ctx: ToolContext, system: str, name: str, retrieval: dict[str, Any], columns: list[str],
+                     code: str | None = None) -> dict[str, Any] | None:
+    """After a run of a saved script: what it came to is kept on this PC's copy (last_run), and last_ok moves only
+    when the run returned its rows. The owner's audit (14 Dec 2026): last_ok used to move on every run that did not
+    raise, also one that stopped part-way, met a sign-in page or answered an error, so a broken script looked healthy.
+    A run that returned rows validates this version; a validated version that is new to the shared map (a candidate, or
+    ahead of the shared one) is promoted to it. Returns what was promoted, or None."""
     saved = _saved(ctx)
-    for item in saved:
-        if item.get("system") == system and item.get("name") == name:
-            item["last_ok"] = time.strftime("%Y-%m-%d")
-    _write(ctx, saved)
+    local = next((s for s in saved if s.get("system") == system and s.get("name") == name), None)
+    maps = ctx.services.portal_maps
+    shared = maps.script(system, name) if maps is not None else None
+    state = mapping_health.sync_state(local, shared)
+    ok = retrieval["outcome"] == COMPLETED
+    moment = ctx.services.now().strftime("%Y-%m-%dT%H:%M:%S")
+    promoted = None
+    if local is not None and state == STALE_COPY and shared is not None:  # the shared version ran: this PC takes it
+        saved = [s for s in saved if s is not local]
+        saved.append({"system": system, **{k: shared[k] for k in ("name", "description", "steps", "params", "version",
+                                                                  "validated") if k in shared},
+                      "saved": moment[:10], "last_ok": moment[:10] if ok else None,
+                      "promoted": shared.get("digest") or mapping_health.script_digest(shared)})
+        _write(ctx, saved)
+        return None
+    if local is not None and _runs_local(ctx, state):  # this PC's copy is the one that ran
+        local["last_run"] = {"at": moment, "outcome": retrieval["outcome"],
+                             **({"kind": retrieval["kind"]} if retrieval.get("kind") else {}), **({"code": code} if code else {})}
+        if ok:
+            digest = mapping_health.script_digest(local)
+            local["last_ok"] = moment[:10]
+            local["validated"] = {"at": moment, "digest": digest, "rows": retrieval.get("rows"), "columns": columns[:400]}
+            if maps is not None and state in (LOCAL_ONLY, AHEAD):
+                try:
+                    entry = maps.keep_script(system, local, local["validated"])
+                    local["promoted"], local["version"] = digest, entry["version"]
+                    promoted = {"script": name, "version": entry["version"],
+                                "note": f"This run returned rows, so version {entry['version']} of '{name}' is now in the "
+                                        "shared map: every PC with the map runs it."}
+                except portal_map.MapError:
+                    pass
+        _write(ctx, saved)
+    return promoted
 
 
 def _write(ctx: ToolContext, saved: list[dict[str, Any]]) -> None:
-    path = _scripts_file(ctx)
+    _write_json(_scripts_file(ctx), saved)
+
+
+def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
     temporary.replace(path)
+
+
+# Candidates: reads that worked, kept so they can become scripts ------------------------------------------------------
+def _candidates_file(ctx: ToolContext) -> Path:
+    assert ctx.services.portals is not None
+    return ctx.services.portals.for_user(ctx.identity.id).root / "candidates.json"
+
+
+def _candidates(ctx: ToolContext) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(_candidates_file(ctx).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    found = [c for c in value if isinstance(c, dict) and c.get("id")] if isinstance(value, list) else []
+    return sorted(found, key=lambda c: (-int(c.get("uses") or 1), str(c.get("last") or "")))
+
+
+def _keep_candidate(ctx: ToolContext, portal: portals.Portal, args: RunArgs, tables: list[tuple[list[str], int]]) -> dict[str, Any] | None:
+    """A read with the question's own steps returned rows: its steps are kept on this PC as a candidate, as they were
+    given (with their {{name}} / P.name parameters, before the values were filled in), so the same read need not be
+    worked out again. A candidate is not a script: it becomes one with portal_save_script, and reaches the shared map
+    only after a run of that script returned rows. No rows are kept, only the steps, the columns and a count."""
+    raw = [step.model_dump(exclude_none=True) for step in args.steps or []]
+    if not any(step.get("action") in ("evaluate", "request", "read_table") for step in raw):
+        return None
+    text = json.dumps(raw, sort_keys=True, ensure_ascii=False)
+    names = [p.name for p in args.params]
+    used = [name for name in names if f"{{{{{name}}}}}" in text or re.search(rf"\bP\.{name}\b", text)]
+    digest = portals.digest({"system": portal.id, "steps": raw})
+    moment = ctx.services.now().strftime("%Y-%m-%dT%H:%M:%S")
+    kept = _candidates(ctx)
+    found = next((c for c in kept if c.get("digest") == digest), None)
+    if found is None:
+        found = {"id": f"c-{digest[:8]}", "digest": digest, "system": portal.id, "steps": portal_map.clean(raw),
+                 "first": moment, "uses": 0}
+        kept.append(found)
+    found.update(title=(args.title or found.get("title") or "")[:160], uses=int(found.get("uses") or 0) + 1, last=moment,
+                 params=[{"name": p.name, "example": p.value} for p in args.params if p.name in used],
+                 parameterized=bool(used), columns=list(dict.fromkeys(c for columns, _ in tables for c in columns))[:200],
+                 rows=sum(total for _, total in tables))
+    kept.sort(key=lambda c: str(c.get("last") or ""), reverse=True)
+    try:
+        _write_json(_candidates_file(ctx), kept[:MAX_CANDIDATES])
+    except OSError:
+        return None
+    return {"id": found["id"], "times_it_worked": found["uses"], "parameterized": found["parameterized"],
+            "note": "This read returned rows; its steps are kept on this PC as a candidate. If it will be asked again, "
+                    f"save it: portal_save_script(system='{portal.id}', candidate='{found['id']}', name=..., "
+                    "description=...)" + ("." if used else ", after giving its filter values as {{name}} parameters "
+                                          "(steps with the values as placeholders, params with an example each).")}
 
 
 def save_script(ctx: ToolContext, args: SaveArgs) -> dict[str, Any]:
     portal = _portal(ctx, args.system)
+    steps = [s.model_dump(exclude_none=True) for s in args.steps or []]
+    params = [{"name": p.name, "example": p.value} for p in args.params]
+    if not steps:
+        found = next((c for c in _candidates(ctx) if c.get("id") == args.candidate and c.get("system") == portal.id), None)
+        if found is None:
+            raise ToolError("not_found", f"No candidate '{args.candidate}' for {portal.name} on this PC; portal_guide "
+                                         "lists them. Give the steps instead.")
+        steps = found["steps"]
+        params = params or [p for p in found.get("params") or [] if isinstance(p, dict)]
+    local, shared = _script_copies(ctx, portal.id, args.name)
     saved = [s for s in _saved(ctx) if not (s.get("system") == portal.id and s.get("name") == args.name)]
     if len(saved) >= MAX_SAVED:
         raise ToolError("too_many_scripts", f"{MAX_SAVED} scripts are saved already; reuse one.")
-    saved.append({"system": portal.id, "name": args.name, "description": args.description,
-                  "steps": [s.model_dump(exclude_none=True) for s in args.steps],
-                  "params": [{"name": p.name, "example": p.value} for p in args.params],
-                  "saved": time.strftime("%Y-%m-%d"), "last_ok": None})
+    entry: dict[str, Any] = {"system": portal.id, "name": args.name, "description": args.description, "steps": steps,
+                             "params": params, "saved": time.strftime("%Y-%m-%d"), "last_ok": None}
+    digest = mapping_health.script_digest(entry)
+    shared_digest = (shared.get("digest") or mapping_health.script_digest(shared)) if shared else None
+    if local is not None and mapping_health.script_digest(local) == digest:
+        # Reworded, not changed: its version, its last good run and its validation stay.
+        entry.update({k: local[k] for k in ("version", "promoted", "validated", "last_ok", "last_run") if k in local})
+    else:
+        earlier = max(int((local or {}).get("version") or 0), int((shared or {}).get("version") or (1 if shared else 0)))
+        entry["version"] = earlier + 1
+        # What this version starts from: the shared version this PC had (so it is ahead of it), or the shared map's
+        # as it is now when this PC had no copy.
+        entry["promoted"] = (local or {}).get("promoted") if local is not None else shared_digest
+    saved.append(entry)
     _write(ctx, saved)
-    in_map = False
-    if ctx.services.portal_maps is not None:
-        try:
-            ctx.services.portal_maps.keep_script(portal.id, saved[-1])
-            in_map = True
-        except portal_map.MapError:
-            pass
-    return {"saved": args.name, "system": portal.id, "in_map": in_map,
-            "note": f"Run it with portal_run(system='{portal.id}', script='{args.name}', params=[...]). " + (
-                "It is kept on this PC and in the portal's map, which Wizard publishes, so a report in the map can name "
-                "it." if in_map else "It is kept on this PC for this person only.")}
+    state = mapping_health.sync_state(entry, shared)
+    note = {
+        IN_SYNC: "It is the shared map's version too.",
+        LOCAL_ONLY: "It is a candidate on this PC. Run it once with real values: when that run returns rows, Wizard "
+                    "promotes it to the portal's shared map, which every PC reads.",
+        AHEAD: f"It is ahead of the shared map's version {(shared or {}).get('version') or 1}. Run it once with real "
+               "values: when that run returns rows, Wizard promotes it.",
+        STALE_COPY: SYNC_WORDS[STALE_COPY] + ".",
+        CONFLICT: "The shared map holds another version changed since this PC last had it, and that one runs. In a "
+                  "mapping run or a task, choose with portal_script_sync(name, keep).",
+    }[state]
+    return {"saved": args.name, "system": portal.id, "version": entry["version"], "sync": state, "in_map": state == IN_SYNC,
+            "note": f"Run it with portal_run(system='{portal.id}', script='{args.name}', params=[...]). {note}"}
+
+
+def script_sync(ctx: ToolContext, args: ScriptSyncArgs) -> dict[str, Any]:
+    """How every saved script of a portal stands on this PC against the shared map, and, in a mapping run, the choice
+    between two versions that were changed apart."""
+    portal = _portal(ctx, args.system)
+    maps = _maps(ctx)
+    if args.name and args.keep:
+        return _resolve_script(ctx, portal, args.name, args.keep)
+    shared = {str(s["name"]): s for s in maps.load(portal.id).get("scripts") or [] if isinstance(s, dict) and s.get("name")}
+    local = {str(s["name"]): s for s in _saved(ctx) if s.get("system") == portal.id and s.get("name")}
+    named = {str(r["script"]): r["id"] for r in maps.load(portal.id)["reports"] if r.get("script")}
+    listed = [{"name": name, **_script_standing(local.get(name), shared.get(name)),
+               **({"report": named[name]} if name in named else {})} for name in sorted(set(local) | set(shared))]
+    missing = [{"name": name, "report": report} for name, report in sorted(named.items())
+               if name not in local and name not in shared]
+    counts: dict[str, int] = {}
+    for item in listed:
+        counts[item["sync"]] = counts.get(item["sync"], 0) + 1
+    return {"system": portal.id, "scripts": listed, "counts": counts,
+            "missing": missing,
+            "missing_note": "Reports that name a script saved nowhere: save it under that name (portal_save_script) and "
+                            "run it once, or read the report with its request." if missing else None,
+            "what_the_states_mean": SYNC_WORDS}
+
+
+def _resolve_script(ctx: ToolContext, portal: portals.Portal, name: str, keep: str) -> dict[str, Any]:
+    if not _mapping(ctx):
+        raise ToolError("task_only", "Choosing between two versions of a script is mapping work: it runs in a task or a "
+                                     "Map run (Settings → Portals). In a question the shared version runs.")
+    local, shared = _script_copies(ctx, portal.id, name)
+    if local is None or shared is None:
+        raise ToolError("not_found", f"'{name}' is not saved both on this PC and in the shared map: nothing to choose.")
+    state = mapping_health.sync_state(local, shared)
+    if state not in (CONFLICT, STALE_COPY):
+        raise ToolError("invalid_arguments", f"'{name}' is {state}: {SYNC_WORDS[state]}. Nothing to choose.")
+    saved = [s for s in _saved(ctx) if not (s.get("system") == portal.id and s.get("name") == name)]
+    if keep == "shared":
+        digest = shared.get("digest") or mapping_health.script_digest(shared)
+        saved.append({"system": portal.id, **{k: shared[k] for k in ("name", "description", "steps", "params", "version",
+                                                                     "validated") if k in shared},
+                      "saved": time.strftime("%Y-%m-%d"), "last_ok": None, "promoted": digest})
+        _write(ctx, saved)
+        return {"system": portal.id, "script": name, "kept": "shared", "version": shared.get("version") or 1,
+                "note": "This PC now has the shared map's version."}
+    digest = mapping_health.script_digest(local)
+    validated = local.get("validated")
+    if not (isinstance(validated, dict) and validated.get("digest") == digest):
+        raise ToolError("invalid_arguments", f"This PC's version of '{name}' has not returned rows in a run yet, so it "
+                                             "is not promoted over the shared one. Run it once in this run "
+                                             f"(portal_run(system='{portal.id}', script='{name}', params=[...])): a "
+                                             "mapping run runs this PC's version. Then choose again.")
+    entry = _maps(ctx).keep_script(portal.id, local, validated)
+    local.update(promoted=digest, version=entry["version"])
+    saved.append(local)
+    _write(ctx, saved)
+    return {"system": portal.id, "script": name, "kept": "this_pc", "version": entry["version"], "map_changed": True,
+            "note": f"This PC's version is now version {entry['version']} in the shared map."}
 
 
 def _maps(ctx: ToolContext) -> portal_map.PortalMaps:
@@ -582,7 +988,7 @@ def read_map(ctx: ToolContext, args: MapArgs) -> dict[str, Any]:
         found = maps.report(portal.id, args.report)
         if found is None:
             raise ToolError("not_found", f"No report '{args.report}' in the {portal.name} map; portal_map(find=...) searches it.")
-        data["report"] = _with_scripts(ctx, portal.id, [found])[0]
+        data["report"] = _with_scripts(ctx, portal.id, [found], full=True)[0]
     elif args.topic:
         found = maps.topic(portal.id, args.topic)
         if found is None:
@@ -595,6 +1001,12 @@ def read_map(ctx: ToolContext, args: MapArgs) -> dict[str, Any]:
     elif args.todo:
         data["todo"] = maps.todo(portal.id)
         data["counts"] = maps.counts(maps.load(portal.id))
+        mine = _local_script_names(ctx, portal.id)
+        data["maturity"] = mapping_health.count_states(m["state"] for m in maps.maturities(portal.id, mine).values())
+        data["frontier"] = maps.frontier(portal.id, scripts=mine)
+        data["frontier_note"] = ("Where mapping goes on: the reports below verified, the nearest to it first, each with "
+                                 "the step that moves it up. A maturity state is worked out from what Wizard recorded "
+                                 "(what was read, run and proven), not from a status you write.")
         unrouted = len(maps.unrouted(maps.load(portal.id)))
         unviewed = len(maps.unviewed(maps.load(portal.id)))
         if unviewed:
@@ -617,11 +1029,19 @@ def _script_known(ctx: ToolContext, system: str, name: str) -> bool:
     return _find_script(ctx, system, name) is not None
 
 
-def _with_scripts(ctx: ToolContext, system: str, reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Reports as a question reads them: one whose script is saved neither on this PC nor in the map says so, so the
-    question reads it with its request or open steps instead of trying the script."""
+def _local_script_names(ctx: ToolContext, system: str) -> set[str]:
+    return {str(s["name"]) for s in _saved(ctx) if s.get("system") == system and s.get("name")}
+
+
+def _with_scripts(ctx: ToolContext, system: str, reports: list[dict[str, Any]], full: bool = False) -> list[dict[str, Any]]:
+    """Reports as a question reads them: each with its maturity (the state, and with `full` the evidence for it), and
+    one whose script is saved neither on this PC nor in the map says so, so the question reads it with its request or
+    open steps instead of trying the script."""
     out = []
+    mine = _local_script_names(ctx, system)
     for report in reports:
+        maturity = _maps(ctx).maturity(system, report, mine)
+        report = {**report, "maturity": maturity if full else maturity["state"]}
         name = report.get("script")
         if name and not _script_known(ctx, system, str(name)):
             report = {**report, "script_missing": f"The script '{name}' is not saved on this PC or in the map: read this "
@@ -724,8 +1144,15 @@ def save_map(ctx: ToolContext, args: MapSaveArgs) -> dict[str, Any]:
     except portal_map.MapError as error:
         raise ToolError("map_full", str(error)) from None
     unsaved = sorted({r.script for r in args.reports if r.script and not _script_known(ctx, portal.id, r.script)})
+    waiting = sorted({r.script for r in args.reports if r.script and r.script not in unsaved
+                      and _maps(ctx).script(portal.id, r.script) is None})
+    kept = result.pop("kept_verified", [])
     warnings = proof_warnings + ([f"Not saved as scripts yet: {', '.join(unsaved)}. Save each with portal_save_script "
-                                  "under that name, or the report names a script no PC can run."] if unsaved else [])
+                                  "under that name, or the report names a script no PC can run."] if unsaved else []) + (
+        [f"Only on this PC so far: {', '.join(waiting)}. Run each once with real values: Wizard promotes a script to "
+         "the shared map when a run of it returns rows."] if waiting else []) + (
+        ["Wizard verified these, so this save did not lower them: " + "; ".join(kept) + ". A verified report goes stale "
+         "by itself when its reads stop working; it is not removed or marked failed by a save."] if kept else [])
     return {"system": portal.id, **result,
             **({"warning": " ".join(warnings)} if warnings else {}),
             "note": f"Saved in the {portal.name} map on this PC; Wizard publishes it to the knowledge base after this run "
@@ -851,6 +1278,109 @@ def prove_request(ctx: ToolContext, args: ProveArgs) -> dict[str, Any]:
                     f"evidence {evidence[0] if evidence else '-'}."}
 
 
+# What lists a portal's reports without clicking through its menus: each platform's own helper (portal_helpers.js).
+DISCOVER = {"gscm": ("Nexacro", "return W.nexacro.menu();"),
+            "asap": ("MicroStrategy", "return await W.mstr.reports();")}
+MENU_ID = re.compile(r"^(menu_?id|pgm_?id|program_?id|scrn_?id|screen_?id|prog_?id|id)$", re.IGNORECASE)
+MENU_NAME = re.compile(r"^(menu_?(nm|name)|pgm_?(nm|name)|program_?(nm|name)|scrn_?(nm|name)|name|title)$", re.IGNORECASE)
+MENU_PARENT = re.compile(r"^((up|upper|parent|prnt|high|hi|p)_?(menu|pgm)?_?id|menu_?group_?id)$", re.IGNORECASE)
+MENU_PAGE = re.compile(r"(url|path|form|page|xfdl)", re.IGNORECASE)
+
+
+def _map_id(value: Any) -> str | None:
+    text = re.sub(r"[^a-z0-9_.-]+", "-", str(value or "").strip().lower()).strip("-.")[:80]
+    return text if re.match(MAP_ID, text) else None
+
+
+def _menu_entries(system: str, value: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """A platform's menu, as its helper returned it, as report entries: (entries, why none could be read)."""
+    if system == "asap":
+        entries = []
+        for item in value if isinstance(value, list) else []:
+            if not (isinstance(item, dict) and item.get("id") and isinstance(item.get("path"), list) and _map_id(item["id"])):
+                continue
+            path = [str(part)[:200] for part in item["path"]][:8]
+            entries.append({"id": _map_id(item["id"]), "menu_id": str(item["id"])[:120], "name": path[-1], "path": path})
+        return entries, None if entries else "the menu request returned no reports"
+    table = portals.table_from(value)
+    if table is None:
+        return [], "the menu helper returned no table"
+    columns, rows, _ = table
+
+    def column(pattern: re.Pattern[str]) -> int | None:
+        return next((i for i, c in enumerate(columns) if pattern.match(str(c))), None)
+
+    at_id, at_name, at_parent = column(MENU_ID), column(MENU_NAME), column(MENU_PARENT)
+    at_page = next((i for i, c in enumerate(columns) if MENU_PAGE.search(str(c)) and i not in (at_id, at_name, at_parent)), None)
+    if at_id is None or at_name is None:
+        return [], ("Wizard could not tell which of the menu's columns hold the menu id and the name (" +
+                    ", ".join(str(c) for c in columns[:30]) + "): list the reports with portal_map_save instead")
+    by_id = {str(row[at_id]): row for row in rows if row[at_id] not in (None, "")}
+    parents = {str(row[at_parent]) for row in rows if at_parent is not None and row[at_parent] not in (None, "")}
+    entries = []
+    for key, row in by_id.items():
+        # A report is a menu entry that opens a page, or, without that column, one that is nobody's parent.
+        leaf = bool(str(row[at_page] or "").strip()) if at_page is not None else key not in parents
+        map_id = _map_id(key)
+        if not leaf or map_id is None or not str(row[at_name] or "").strip():
+            continue
+        trail: list[str] = []
+        seen: set[int] = set()
+        current: list[Any] | None = row
+        while current is not None and len(trail) < 8 and id(current) not in seen:
+            seen.add(id(current))
+            trail.insert(0, str(current[at_name] or "")[:200])
+            current = by_id.get(str(current[at_parent])) if at_parent is not None else None
+        entries.append({"id": map_id, "menu_id": key[:120], "name": trail[-1], "path": [p for p in trail if p]})
+    return entries, None if entries else "the menu holds no entry that opens a report"
+
+
+def discover(ctx: ToolContext, args: DiscoverArgs) -> dict[str, Any]:
+    """List a portal's reports with the platform's own helper and add the ones the map does not hold yet."""
+    portal = _portal(ctx, args.system)
+    maps = _maps(ctx)
+    if portal.id not in DISCOVER:
+        raise ToolError("invalid_arguments", f"{portal.name} has no menu of reports to list this way. Its tables are "
+                                             "found in the information catalog (portal_guide says how).")
+    platform, script = DISCOVER[portal.id]
+    browser = ctx.services.portals.for_user(ctx.identity.id)  # type: ignore[union-attr]
+    steps = [{"action": "evaluate", "script": script, "timeout_ms": 120_000}]
+    try:
+        result = browser.execute(portal, steps, {})
+    except PortalError as error:
+        raise ToolError(error.code, portals.scrub(error.message)) from None
+    outputs = result.get("outputs") or []
+    value = outputs[0].get("value") if outputs else None
+    if "stopped" in result or value is None:
+        stopped = result.get("stopped") or {}
+        raise ToolError(str(stopped.get("code") or "step_failed"), portals.scrub(str(
+            stopped.get("message") or f"{portal.name}'s menu could not be read")) + " Open the portal's start page first "
+            "(portal_run with a goto), then discover again. Nothing in the map was changed.")
+    entries, problem = _menu_entries(portal.id, value)
+    if not entries:
+        return {"system": portal.id, "platform": platform, "discovered": 0, "note": f"Nothing was added: {problem}."}
+    try:
+        merged = maps.discover(portal.id, entries)
+    except portal_map.MapError as error:
+        raise ToolError("map_full", str(error)) from None
+    table = portals.table_from([{"id": e["id"], "menu_id": e["menu_id"], "name": e["name"], "path": " > ".join(e["path"])}
+                                for e in entries])
+    evidence_id = None
+    if table is not None:
+        columns, rows, total = table
+        evidence_id = _record(ctx, portal, RunArgs(system=portal.id, title=f"{portal.name} menu: its reports"), steps,
+                              {"step": 1, "action": "evaluate"}, result.get("page", {}), columns, rows, total,
+                              ctx.services.now().isoformat())
+    return {"system": portal.id, "platform": platform, "listed": len(entries), "added": merged["added"][:60],
+            "added_total": len(merged["added"]), "already_in_the_map": merged["known"],
+            "details_filled_in": merged["filled"][:60], "no_longer_listed": merged["not_listed"][:40],
+            "map_changed": bool(merged["added"] or merged["filled"]),
+            **({"evidence_id": evidence_id, "cite_as": f"[{evidence_id}]"} if evidence_id else {}),
+            "note": "New reports are in the map as discovered (status todo); what the map already held was left as it "
+                    "is. A report the menu no longer lists is not removed: it may be outside this person's menu. "
+                    "portal_map(todo=true) lists where mapping goes on."}
+
+
 PORTAL_TOOLS = [
     ToolSpec("portal_guide",
              "How a company portal (ASAP, GSCM, the Big Data Portal: its information catalog, where tables are found, "
@@ -872,8 +1402,22 @@ PORTAL_TOOLS = [
              "submissions, uploads, access requests, sign-outs and other hosts.", RunArgs, run, "portal", "source"),
     ToolSpec("portal_save_script",
              "Keep steps that worked as a named script for this person's portal, with parameters, so a later question "
-             "runs it with portal_run(script=...) instead of exploring again. Saves on this PC only; it changes "
-             "nothing in the portal.", SaveArgs, save_script, "portal", "present"),
+             "runs it with portal_run(script=...) instead of exploring again (give the steps, or the id of a candidate "
+             "portal_guide lists). It is saved on this PC as a new version and is a candidate until a run of it returns "
+             "rows: Wizard then promotes that version to the portal's shared map. It changes nothing in the portal.",
+             SaveArgs, save_script, "portal", "present"),
+    ToolSpec("portal_script_sync",
+             "How a portal's saved scripts stand on this PC against the shared map: each with its version and whether "
+             "it is the same in both, a candidate only on this PC, ahead of the shared version, older than it, or in "
+             "conflict (changed in both), plus the scripts that reports name and nobody saved. In a mapping run or a "
+             "task, name and keep choose between two versions in conflict. It changes nothing in the portal.",
+             ScriptSyncArgs, script_sync, "portal", "knowledge"),
+    ToolSpec("portal_discover",
+             "List every report of a portal from its own menu, without clicking through it (GSCM: the Nexacro menu "
+             "dataset; ASAP: MicroStrategy's menu requests), and add the ones the map does not hold yet as discovered. "
+             "What the map already holds is never changed or removed. Use it when a map lists no reports yet, or to "
+             "find reports added to the portal since. Same read-only rules as portal_run.",
+             DiscoverArgs, discover, "portal", "source"),
     ToolSpec("portal_map",
              "The map Wizard keeps of a company portal (GSCM, ASAP, the Big Data Portal): what Gemini learned exploring "
              "it. Without arguments: how the portal works, its proven shortcuts, and the index of mapped reports. find: "

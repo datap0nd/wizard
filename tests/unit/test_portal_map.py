@@ -50,7 +50,8 @@ def test_the_map_merges_what_each_save_adds_and_finds_reports_by_business_words(
     assert summary["overview"] == "A Nexacro client." and summary["counts"] == {"todo": 2, "mapped": 1, "partial": 0,
                                                                                  "failed": 0, "skipped": 0}
     assert summary["reports"] == [{"id": "as480", "name": "Weekly Sell-out", "path": "SCM > Sales > Weekly Sell-out",
-                                   "status": "mapped", "fast": True}]
+                                   "status": "mapped", "maturity": "executable", "fast": True}]
+    assert summary["maturity"]["discovered"] == 2 and summary["maturity"]["executable"] == 1
     assert summary["topics"][0]["text"].startswith("application.gfn_openMenu")
     maps.save("gscm", remove=["mt100"])
     assert maps.report("gscm", "mt100") is None and maps.load("gscm")["log"][0]["note"] == "Listed the menu."
@@ -219,10 +220,19 @@ def test_gemini_reads_the_map_first_and_adds_to_it(tmp_path: Path):
     assert bad.error_code == "invalid_arguments"
 
 
-def test_saved_scripts_travel_with_the_map_and_a_missing_one_is_named(tmp_path: Path):
+def test_saved_scripts_travel_with_the_map_and_a_missing_one_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """The owner's run of 3 Nov 2026: the published map named a script that was saved on no PC reading it, and the run
-    spent a step finding that out. Scripts are kept in the map now, and a report whose script nobody saved says so."""
+    spent a step finding that out. Scripts are kept in the map now, and a report whose script nobody saved says so.
+    Since 14 Dec 2026 a saved script is this PC's candidate until one run of it returned rows; that run promotes it."""
+    from wizard_connectors.portal_browser import PortalBrowser
     from wizard_connectors.tools import portal_tools
+
+    def execute(self: Any, portal: Any, steps: list[dict[str, Any]], params: dict[str, Any]) -> dict[str, Any]:
+        return {"outputs": [{"step": 1, "action": "evaluate", "value": [{"MKT": params["market"], "QTY": 5}]}],
+                "page": {"url": portal.url, "title": portal.name},
+                "log": {"requests": [], "blocked": [], "dialogs": [], "console_errors": []}}
+
+    monkeypatch.setattr(PortalBrowser, "execute", execute)
 
     registry, context = tools(tmp_path)
     saved = registry.execute("portal_map_save", {"system": "gscm", "reports": [
@@ -236,8 +246,14 @@ def test_saved_scripts_travel_with_the_map_and_a_missing_one_is_named(tmp_path: 
     kept = registry.execute("portal_save_script", {"system": "gscm", "name": "actual-sales", "description": "Actual sales by market.",
                                                    "steps": [{"action": "evaluate", "script": "return P.market;"}],
                                                    "params": [{"name": "market", "value": "AE"}]}, context)
-    assert kept.ok and kept.data["in_map"] and "in the portal's map" in kept.data["note"]
+    assert kept.ok and kept.data["sync"] == "candidate" and not kept.data["in_map"], "a candidate until it returned rows"
+    assert context.services.portal_maps.script_names("gscm") == []
     assert "script_missing" not in registry.execute("portal_map", {"system": "gscm", "report": "as470"}, context).data["report"]
+    ran = registry.execute("portal_run", {"system": "gscm", "script": "actual-sales",
+                                          "params": [{"name": "market", "value": "AE"}]}, context)
+    assert ran.ok and ran.data["retrieval"]["outcome"] == "completed" and ran.data["map_changed"]
+    assert ran.data["script_promoted"]["version"] == 1, "the validated run promotes it to the shared map"
+    assert context.services.portal_maps.script_names("gscm") == ["actual-sales"]
     assert "## Saved scripts" in render(context.services.portal_maps.load("gscm"))
 
     # Another person (another PC) has no scripts of their own, only the map: the script runs from the map's copy.

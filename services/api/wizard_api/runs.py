@@ -27,7 +27,7 @@ from wizard_connectors.tools.kb_tools import TASK_ONLY
 from wizard_connectors.tools.systems import ASK_FOR_SYSTEM, SystemChoice, offered, system_of
 from wizard_connectors.tools.task_tools import TASK_FILE_NAMES
 
-from . import source_order
+from . import run_outcome, source_order
 from . import usage as usage_guard
 from .attachments import AttachmentError, Attachments
 from .attachments import public as public_attachment
@@ -79,8 +79,6 @@ CANNOT_RUN = ("gemini_signin_required", "chatgpt_signin_required", "claude_signi
 # A new chat's name from Gemini (owner, 30 Oct 2026): asked beside the first answer; the answer waits at most this long
 # for it before it is shown finished, so the chat list it refreshes already has the name.
 TITLE_WAIT_S = 5.0
-# An answer that is ready while the portals' sign-in check is still running waits this long for it, so the card shows it.
-SIGN_IN_WAIT_S = 1.5
 # Gemini asks the person one question before a long route (owner, 3 Nov 2026: "ASKING the user for more info before
 # proceeding ... like a prompt helper"): only in a question, once, and the run then stops gathering data.
 ASK_PERSON = "wizard_ask_person"
@@ -320,8 +318,11 @@ class ActiveRun:
     maps_changed: set[str] = field(default_factory=set)  # portals whose map this run added to (published after it)
     kb_saves: int = 0  # knowledge-base saves that committed in this run (a task that repeats needs progress to go on)
     needs_sign_in: bool = False  # a portal asked for a sign-in during this run
+    # What this run's reads came to (run_outcome.py): failed calls not worth sending again, approaches tried, and
+    # whether the request ends completed, partly completed or blocked.
+    reads: run_outcome.Reads = field(default_factory=run_outcome.Reads)
+    cut_short: str | None = None  # why a read Gemini asked for was refused (time, usage, repeats): the outcome says so
     ended: bool = False  # run_finished or run_failed was sent: nothing more is announced for this run
-    sign_in_check: asyncio.Task[None] | None = None  # the portals' sign-in check beside the answer
     task: asyncio.Task[None] | None = None
     title_task: asyncio.Task[None] | None = None  # Gemini naming a new chat, beside the answer
 
@@ -962,6 +963,9 @@ class RunManager:
                                   services=self.services, choice=run.choice, task=run.work if run.kind == "task" else None,
                                   kind=run.kind)
             outcome = await asyncio.to_thread(self.registry.execute, name, args, context)
+            system = system_of(name, args)
+            run.reads.note(name, args, spec.category if spec else None, system, call_signature(name, args), outcome)
+            outcome = run.reads.with_tried(system, name, outcome)
         if spec and spec.category == "source":
             self.store.audit(run.identity.id, f"tool:{name}", run_id=run.id,
                              system=str(args.get("system")) if name.startswith("portal_") else name.split("_", 1)[0],
@@ -987,12 +991,15 @@ class RunManager:
             schedule = next(s for s in self.store.schedules(run.conversation_id, run.id) if s["label"] == outcome.data["schedule"])
             await self.emit(run, "schedule_proposed", {"schedule": public_schedule(schedule)})
         if outcome.ok and ((name in MAP_WRITES and outcome.data.get("proven", True)) or
-                           (name == "portal_save_script" and outcome.data.get("in_map"))):
+                           (name == "portal_save_script" and outcome.data.get("in_map")) or
+                           # a validated script promoted, the portal's menu merged in, a script conflict settled
+                           outcome.data.get("map_changed")):
             run.maps_changed.add(str(outcome.data.get("system")))
         if outcome.ok and name == "wizard_kb_save_notes":
             run.kb_saves += 1
         if not outcome.ok and outcome.error_code == "sign_in_required":
             run.needs_sign_in = True
+            await self._sign_in_needed(run, system_of(name, args))
         if outcome.ok and "deck_id" in outcome.data:
             deck = next(d for d in self.store.decks(run.conversation_id, run.id) if d["id"] == outcome.data["deck_id"])
             await self.emit(run, "deck_added", {"deck": deck})
@@ -1025,6 +1032,7 @@ class RunManager:
         limit = (min(EXPLORE_TOOL_CALLS, self.settings.max_tool_calls) if run.kind == "explore" else
                  min(TASK_ROUND_TOOL_CALLS, self.settings.max_tool_calls) if in_rounds else self.settings.max_tool_calls)
         if run.tool_calls > limit and not ((run.kind == "explore" and name in MAP_WRITES) or (in_rounds and name in TASK_WRITES)):
+            run.cut_short = run.cut_short or f"The run reached its limit of {limit} tool calls."
             return ToolOutcome(False, {}, 0, "tool_budget_exhausted",
                                f"This run reached its limit of {limit} tool calls. " + (
                                    "Save what you learned with portal_map_save if you have not, then summarise this round; "
@@ -1068,16 +1076,24 @@ class RunManager:
             return ToolOutcome(False, {}, 0, "repeated_call",
                                f"You already made this exact call {REPEAT_LIMIT} times in this run; the tools are read-only, "
                                "so it returns the same result. Use that result, change the call, or answer with what you have.")
+        again = run.reads.failed_before(signature)
+        if again is not None:  # it failed for a reason the same call cannot change: inspect the error, do not resend
+            run.repeats_refused += 1
+            log.warning("run %s: Gemini sent again a %s call that had failed (%s); refused", run.id, name,
+                        run.reads.failed[signature]["code"])
+            return again
         if category is not None and category not in RESEARCH:
             return None
         if run.repeats_refused >= LOOP_STOP:
             self._answer_due(run, "This run kept repeating calls.")
+            run.cut_short = run.cut_short or "The run kept repeating calls and was held to its answer."
             return ToolOutcome(False, {}, 0, "loop_stopped",
                                "This run keeps repeating calls. Stop gathering data and write your answer now with what you "
                                "have; say what is missing.")
         over = self._over_budget(run)
         if over:
             self._answer_due(run, over)
+            run.cut_short = run.cut_short or over  # a read Gemini asked for was refused: the outcome says so
             return ToolOutcome(False, {}, 0, "usage_budget_reached",
                                f"{over} Stop gathering data and write your answer now with what you have; say what is "
                                "missing, and that the person can ask for the rest in a follow-up." + (
@@ -1085,6 +1101,7 @@ class RunManager:
         left = self._left(run)
         if run.started and left < wrap_up_window(self.settings.run_timeout_s, run.slowest_step):
             self._answer_due(run, f"About {max(1, round(left / 60))} minute(s) remain before this run's time limit.")
+            run.cut_short = run.cut_short or "The run reached its time limit before every read it wanted."
             return ToolOutcome(False, {}, 0, "time_nearly_up",
                                f"About {max(1, round(left / 60))} minute(s) remain before this run's time limit. Stop "
                                "gathering data and write your answer now with what you have; say what is missing. If what "
@@ -1449,8 +1466,6 @@ class RunManager:
                         raise AgentFailure("usage_guard", refused)
                     run.budget = self.usage.answer_budget(run.identity.id, run.paid)
                     budget_usd = self.usage.claude_left(run.identity.id) if run.paid == "claude-code" else None
-                if run.kind not in LANES:  # a question (and its check or brief), not a mapping round or a task
-                    run.sign_in_check = asyncio.get_running_loop().create_task(self._sign_in_check(run))
                 today = datetime.now().astimezone().date()  # the server's local date: on Gulf time UTC is still yesterday until 04:00
                 history = self.history(run)
                 choice = run.choice
@@ -1505,35 +1520,16 @@ class RunManager:
         finally:
             self.active.pop(run.id, None)
 
-    async def _sign_in_check(self, run: ActiveRun) -> None:
-        """Before an answer, a check in code (never Gemini) of whether the person is still signed in to the portals this
-        question may read (owner, 13 Nov 2026, docs/decisions/2026-11-13-portal-sign-in-check.md). The stage shows a
-        portal that ended the sign-in with a Sign in button instead of "ready", and the page turns the bar at its top
-        (and WizardBar's button) yellow until the person signs in again. It runs beside the answer: Gemini is not told,
-        and its portal calls wait only for the browser, which runs one job at a time."""
+    async def _sign_in_needed(self, run: ActiveRun, system: str | None) -> None:
+        """A read of a portal ended in sign_in_required: Wizard could not renew the sign-in by itself, so the person is
+        asked, for that portal only (owner, 14 Dec 2026, docs/decisions/2026-12-14-portal-sign-in-by-itself.md). The
+        page turns the bar at its top (and WizardBar's button) yellow and names the portal. No portal is checked
+        before a question any more, and one this run never read never asks."""
         browsers = self.services.portals
-        if browsers is None:
+        if browsers is None or run.ended or system not in {p.id for p in browsers.settings.portals}:
             return
-        ids = [p.id for p in browsers.settings.portals
-               if run.identity.can_use_system(p.id) and (run.choice is None or run.choice.allows(p.id))]
-        if not ids:
-            return
-        browser = browsers.for_user(run.identity.id)
-        try:
-            due = browser.sign_in_due(ids)
-            if due:  # the stage shows "checking" on these meanwhile
-                before = browser.sign_in_state(ids)
-                await self._sign_in_event(run, {**before, "checking": True, "portals": [
-                    {**p, "checking": p.get("checking") or p["portal"] in due} for p in before["portals"]]})
-            state = await asyncio.to_thread(browser.check_for_question, ids)
-        except Exception:  # noqa: BLE001 - the check never touches the answer
-            log.exception("run %s: the portals' sign-in check failed", run.id)
-            return
-        await self._sign_in_event(run, state)
-
-    async def _sign_in_event(self, run: ActiveRun, state: dict[str, Any]) -> None:
-        if not run.ended:  # a check that ends after the answer is kept by the browser; the page reads it from there
-            await self.emit(run, "portal_sign_in", state)
+        state = browsers.for_user(run.identity.id).sign_in_state()
+        await self.emit(run, "portal_sign_in", state)
 
     async def _fail(self, run: ActiveRun, code: str, message: str, status: str = "failed",
                     details: dict[str, str] | None = None) -> None:
@@ -1607,6 +1603,10 @@ class RunManager:
         statuses = {c["overall"] for c in run.checks}
         check_status = "DISCREPANCY" if "DISCREPANCY" in statuses else "CHECKED" if "CHECKED" in statuses else "NOT_CHECKED"
         check_summary = run.checks[-1]["summary"] if run.checks else None
+        names = {p.id: p.name for p in (self.services.portals.settings.portals if self.services.portals is not None else ())}
+        names.setdefault("postgresql", self.services.postgres_name)
+        outcome = run.reads.outcome({"attachment": "your file", "dashboards": "Dashboards", "nerp": "N-ERP",
+                                     "asap": "ASAP", "gscm": "GSCM", **names}, run.cut_short)
         report_id = new_id("rpt")
         created = now()
         timeline = [e for e in self.store.events(run.id) if e["type"] in ("tool_finished", "note", "warning", "check_result",
@@ -1621,7 +1621,7 @@ class RunManager:
             "runtime": {"kind": self.agent(run).kind, "label": self.agent(run).label(), "model": run.session.get("model")
                         or self.agent(run).model, "session_id": run.session.get("session_id"),
                         "name": getattr(self.agent(run), "name", "Gemini")},
-            "check": {"status": check_status, "summary": check_summary},
+            "check": {"status": check_status, "summary": check_summary}, "outcome": outcome,
             "systems": None if run.choice is None else run.choice.chosen(),
             "steers": [public_steer(s) for s in run.steers if s["kind"] == "note"], "rejected_evidence": run.rejected,
             "warnings": run.warnings, "stats": run.stats, "usage": run.usage,
@@ -1641,13 +1641,12 @@ class RunManager:
         if run.title_task and not run.title_task.done():
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(run.title_task), TITLE_WAIT_S)
-        if run.sign_in_check and not run.sign_in_check.done():
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(asyncio.shield(run.sign_in_check), SIGN_IN_WAIT_S)
         run.ended = True
         self._publish(run, "run_finished", {"status": "succeeded", "report_id": report_id, "answer": answer,
                                             "data_mode": data_mode, "check_status": check_status,
                                             "check_summary": check_summary, "warnings": run.warnings,
+                                            # Whether what was asked was read: completed, partial or blocked, and why.
+                                            "outcome": outcome,
                                             "evidence_ids": evidence_ids, "stats": run.stats, "usage": run.usage,
                                             # Whose words the answer is: in Eco, the lead's, or Gemini's when it asked
                                             # the person, made a presentation, or the lead could not write.

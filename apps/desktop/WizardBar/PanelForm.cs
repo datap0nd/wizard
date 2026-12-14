@@ -36,7 +36,7 @@ namespace WizardBar
         public event Action<List<string>> FilesDropped;
         /// <summary>What the wizard on the page acts out while a question runs, for the button to act out too.</summary>
         public event Action<string> ActivityChanged;
-        /// <summary>The portals whose sign-in has ended (none: an empty list), from Wizard's check before each answer: the
+        /// <summary>The portals whose sign-in has ended (none: an empty list), from the reads that needed them: the
         /// button turns yellow while there are any.</summary>
         public event Action<List<string>> SignInChanged;
         private string settingsPending;  // the open-settings message to post once the page has loaded

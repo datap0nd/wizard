@@ -1,7 +1,7 @@
 import type {BrainLive, BrainMap} from './brain';
 import type {CasePreview, CasePublished, SiteStatus} from './cases';
 import type {SavedExport} from './visualEnv';
-import type {GuardLevel, Attachment, Bootstrap, Cadence, ConversationSummary, Evidence, GeminiAccount, GeminiQuota, LocalFile, Memory, ModelAccounts, Output, PortalCheck, PortalMapView, PortalStatus, PromptQueue, PromptSeparator, ProviderId, RecurringList, Report, RunRecord, SavedFile, Schedule, SettingsImported, SettingsSaved, SettingsTest, SettingsTestResult, SettingsView, SourceCatalog, SourceSummary, Steer, SteerReason, TasksView, UpdateInfo} from './types';
+import type {GuardLevel, Attachment, Bootstrap, Cadence, ConversationSummary, Evidence, GeminiAccount, GeminiQuota, LocalFile, MappingHealthView, Memory, ModelAccounts, Output, PortalAccount, PortalCheck, PortalMapView, PortalStatus, PromptQueue, PromptSeparator, ProviderId, RecurringList, Report, RunRecord, SavedFile, Schedule, SettingsImported, SettingsSaved, SettingsTest, SettingsTestResult, SettingsView, SourceCatalog, SourceSummary, Steer, SteerReason, TasksView, UpdateInfo} from './types';
 
 /** What a note to Wizard did: reached the running answer (steer), or became the next question (follow_up). */
 export interface SteerResult {
@@ -138,7 +138,13 @@ export const api = {
   leaveDeveloperMode: () => request<{developer_mode: boolean}>('/api/v1/developer-mode', {method: 'DELETE'}),
   updates: (refresh = false) => request<UpdateInfo>(`/api/v1/updates${refresh ? '?refresh=true' : ''}`),
   portals: () => request<PortalStatus>('/api/v1/portals'),
-  portalSignIn: () => request<PortalStatus>('/api/v1/portals/sign-in', {body: {}}),
+  /** Opens the sign-in window: for these portals (the ones a read needed), or for every portal when none is named. */
+  portalSignIn: (portals?: string[]) => request<PortalStatus>('/api/v1/portals/sign-in', {body: portals?.length ? {portals} : {}}),
+  /** The account Wizard signs in with by itself: saved in this PC's secret store, never returned. */
+  portalAccount: (username: string, password: string) =>
+    request<{account: PortalAccount}>('/api/v1/portals/account', {method: 'PUT', body: {username, password}}),
+  forgetPortalAccount: () => request<{account: PortalAccount}>('/api/v1/portals/account', {method: 'DELETE'}),
+  mappingHealth: () => request<MappingHealthView>('/api/v1/mapping/health'),
   portalSignedIn: () => request<PortalStatus>('/api/v1/portals/sign-in/done', {body: {}}),
   portalCheck: () => request<PortalCheck>('/api/v1/portals/check', {body: {}}),
   mapPortal: (system: string) => request<PortalMapView>(`/api/v1/portals/${encodeURIComponent(system)}/map`, {body: {}}),

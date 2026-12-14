@@ -20,11 +20,13 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
 
+from .. import failures
 from ..catalog import Catalog
 from ..dashboards import Dashboards
 from ..entitlements import Identity
 from ..fixture_source import FixtureSource, SourceError
 from ..knowledge import KnowledgeBase
+from ..mapping_health import MappingLedger
 from ..metronome import MetronomeSettings
 from ..nerp import NerpQuery
 from ..portal_browser import PortalBrowsers
@@ -90,6 +92,8 @@ class Services:
     dashboards: Dashboards | None = None
     # NERP's views on their own PostgreSQL server (nerp.py), read with Gemini's SELECT; None = not connected here.
     nerp: NerpQuery | None = None
+    # What reads of mapped targets came to on this PC (mapping_health.py): counts, dates and failure kinds, no rows.
+    ledger: MappingLedger | None = None
     now: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
 
 
@@ -123,8 +127,15 @@ class ToolOutcome:
     error_code: str | None = None
     error_message: str | None = None
 
+    @property
+    def failure(self) -> failures.Failure | None:
+        """What kind of failure this is and whether the same call may be sent again (failures.py); None when it ran."""
+        return None if self.ok else failures.classify(self.error_code, self.error_message)
+
     def as_text(self) -> str:
-        payload = self.data if self.ok else {"error": {"code": self.error_code, "message": self.error_message}}
+        failure = self.failure
+        payload = self.data if failure is None else {"error": {"code": self.error_code, "message": self.error_message,
+                                                               **failure.public()}}
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 

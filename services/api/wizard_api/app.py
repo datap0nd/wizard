@@ -31,11 +31,13 @@ from wizard_agent.secret_box import SecretBox
 from wizard_connectors import metronome
 from wizard_connectors.content import errors, validate_content
 from wizard_connectors.entitlements import Identity, IdentityDirectory, SystemRights
+from wizard_connectors.mapping_health import MappingLedger
 from wizard_connectors.paths import ROOT
 from wizard_connectors.portal_browser import PortalBrowser, PortalBrowsers, PortalError
 from wizard_connectors.portal_map import PortalMaps, Published
 from wizard_connectors.task_files import TaskFiles
 from wizard_connectors.tools import build_registry, build_services, connect_nerp, retire_portal_catalogs
+from wizard_connectors.tools.health_tools import health_view
 from wizard_connectors.tools.systems import SystemChoice
 
 from . import __version__, brain, developer_mode, knowledge_sync, provisioning, settings_pane, systems, team_dashboards
@@ -122,6 +124,16 @@ class Body(BaseModel):
 
 class LoginBody(Body):
     user_id: str = Field(min_length=1, max_length=64)
+
+
+class SignInBody(Body):
+    # The portals the sign-in window opens (the ones a read needed); absent or empty: every portal configured.
+    portals: list[str] | None = Field(default=None, max_length=10)
+
+
+class PortalAccountBody(Body):
+    username: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=1, max_length=500)
 
 
 class RunBody(Body):
@@ -371,12 +383,15 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
     elif settings.nerp_problem:
         log.warning("NERP is off: %s (Settings → NERP)", settings.nerp_problem)
     secret_box = SecretBox()
+    # What each read of a report, script or relation came to on this PC (mapping maturity and health, 14 Dec 2026).
+    services.ledger = MappingLedger(settings.data_dir / "mapping-health.json")
     if settings.portals:
         services.portals = PortalBrowsers(settings.portals, settings.user_home, secrets=secret_box)
         writer = map_writer(settings) if settings.kb_repo and settings.kb_write_token else None
         services.portal_maps = PortalMaps(settings.data_dir / "portal-maps",
                                           settings.content_dir / "portal-maps" if settings.content_dir else None, writer,
-                                          {p.id: p.name for p in settings.portals.portals}, repo_prefix=settings.kb_path)
+                                          {p.id: p.name for p in settings.portals.portals}, repo_prefix=settings.kb_path,
+                                          ledger=services.ledger)
         # A portal whose map has mapped reports is read through its map: its report catalog is retired (2 Nov 2026).
         retired = retire_portal_catalogs(services)
         if retired:
@@ -1625,10 +1640,10 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
             raise HTTPException(404, "No company portals are configured on this Wizard (Settings → Portals).")
         return identity, services.portals.for_user(identity.id)
 
-    async def portal_action(request: Request, action: str) -> dict[str, Any]:
+    async def portal_action(request: Request, action: str, *args: Any) -> dict[str, Any]:
         identity, browser = portal_browser(request)
         try:
-            result = await asyncio.to_thread(getattr(browser, action))
+            result = await asyncio.to_thread(getattr(browser, action), *args)
         except PortalError as error:
             raise HTTPException(409, error.message) from None
         if action != "status":
@@ -1882,9 +1897,12 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
         return map_view(identity, portal.id)
 
     @app.post("/api/v1/portals/sign-in")
-    async def portals_sign_in(request: Request) -> dict[str, Any]:
-        """Opens a visible window of Wizard's browser on this PC, one tab per portal, for the person to sign in."""
-        return await portal_action(request, "begin_sign_in")
+    async def portals_sign_in(request: Request, body: SignInBody | None = None) -> dict[str, Any]:
+        """Opens a visible window of Wizard's browser on this PC for the person to sign in: one tab per portal named
+        (the ones a read needed, from the yellow bar), or per portal configured when none is (Settings → Portals)."""
+        identity = me(request)
+        chosen = [p for p in (body.portals if body else None) or [] if p in portal_ids and identity.can_use_system(p)]
+        return await portal_action(request, "begin_sign_in", chosen or None)
 
     @app.post("/api/v1/portals/sign-in/done")
     async def portals_signed_in(request: Request) -> dict[str, Any]:
@@ -1893,6 +1911,23 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
     @app.post("/api/v1/portals/check")
     async def portals_check(request: Request) -> dict[str, Any]:
         return await portal_action(request, "check")
+
+    @app.get("/api/v1/mapping/health")
+    async def mapping_health(request: Request) -> dict[str, Any]:
+        """How well Wizard knows each platform this person has (Settings → Mapping health, developer mode): coverage by
+        maturity state, the last verification, how reads went and the failures still open. Metadata only."""
+        identity = me(request)
+        return await asyncio.to_thread(health_view, services, identity)
+
+    # The account Wizard signs in to the portals with by itself (owner, 14 Dec 2026): the person's own choice, kept in
+    # the secret store on this PC, typed by Wizard's code into the sign-in form and never returned by any endpoint.
+    @app.put("/api/v1/portals/account")
+    async def portals_save_account(request: Request, body: PortalAccountBody) -> dict[str, Any]:
+        return {"account": await portal_action(request, "set_account", body.username, body.password)}
+
+    @app.delete("/api/v1/portals/account")
+    async def portals_forget_account(request: Request) -> dict[str, Any]:
+        return {"account": await portal_action(request, "clear_account")}
 
     # Settings pane, model picker and updates (a person's own install only) ----------------------------------------------
     def settings_owner(request: Request) -> Identity:

@@ -54,6 +54,18 @@ DATABASES = ("SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND 
              "AND datname <> current_database() AND pg_catalog.has_database_privilege(datname, 'CONNECT') ORDER BY 1")
 # Metadata schemas a query may always read, whatever WIZARD_PG_SCHEMAS allows.
 METADATA_SCHEMAS = frozenset({"pg_catalog", "information_schema"})
+# Every table, view, materialized view, foreign and partitioned table outside the system schemas with its columns, and
+# whether this account may SELECT from it: what the dataset notes are reconciled against (pg_reconcile.py). pg_attribute
+# rather than information_schema.columns, which leaves materialized views out.
+CATALOG = ("SELECT n.nspname AS schema, c.relname AS name, c.relkind AS kind, "
+           "pg_catalog.has_table_privilege(c.oid, 'SELECT') AS readable, a.attname AS column_name, "
+           "pg_catalog.format_type(a.atttypid, a.atttypmod) AS column_type "
+           "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+           "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+           "WHERE c.relkind IN ('r', 'v', 'm', 'f', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+           "AND n.nspname NOT LIKE 'pg\\_%' ORDER BY n.nspname, c.relname, a.attnum")
+MAX_CATALOG_ROWS = 200_000
+RELATION_KINDS = {"r": "table", "v": "view", "m": "materialized view", "f": "foreign table", "p": "partitioned table"}
 MAX_RELATIONS = 20_000      # names compared for a missing relation
 MAX_SIMILAR = 5
 MAX_OTHER_DATABASES = 12
@@ -155,6 +167,9 @@ class QueryResult:
     truncated: bool
     elapsed_ms: int
     digest: str
+    # The relations the statement's plan reads, as schema.name, when the plan was read (the schemas Wizard may query
+    # are limited); empty otherwise.
+    relations: tuple[str, ...] = ()
 
 
 class PostgresQuery:
@@ -177,7 +192,7 @@ class PostgresQuery:
         started = time.perf_counter()
         try:
             session.rows("START TRANSACTION READ ONLY")
-            self.check(session, text, wrapped)
+            read = self.check(session, text, wrapped) or []
             columns, rows = session.query(wrapped)
         except SourceError:
             raise
@@ -205,19 +220,53 @@ class PostgresQuery:
         out_rows = [[plain(v) for v in row] for row in rows[:max_rows]]
         digest = hashlib.sha256(json.dumps([names, out_rows], default=str, sort_keys=True).encode()).hexdigest()
         return QueryResult(database, out_columns, out_rows, len(rows) > max_rows,
-                           int((time.perf_counter() - started) * 1000), digest)
+                           int((time.perf_counter() - started) * 1000), digest,
+                           tuple(dict.fromkeys(f"{schema}.{name}" for schema, name in read
+                                               if name and schema not in METADATA_SCHEMAS)))
 
-    def check(self, session: QuerySession, text: str, wrapped: str) -> None:
+    def check(self, session: QuerySession, text: str, wrapped: str) -> list[tuple[str, str]] | None:
         """What a statement must pass before it runs, in its own read-only transaction: here, the schemas it reads.
-        NERP's query (nerp.py) checks that it names only the views of its schema instead."""
+        NERP's query (nerp.py) checks that it names only the views of its schema instead. Returns the relations its
+        plan reads, when the plan was read."""
         if self.settings.schemas:
-            self.check_schemas(session, wrapped)
+            return self.check_schemas(session, wrapped)
+        return None
+
+    def catalog(self, database: str | None = None) -> list[dict[str, Any]]:
+        """The database's own list of relations with their columns, in the schemas Wizard may query: catalog reads
+        only, in a read-only transaction that is rolled back, on a connection closed afterwards. Each relation says
+        whether this account may read it."""
+        database = database or self.settings.database
+        try:
+            session = self.connect(self.settings, database)
+        except PgError as error:
+            raise SourceError("source_unavailable", f"PostgreSQL is not reachable: {error}") from None
+        try:
+            session.rows("START TRANSACTION READ ONLY")
+            found = session.rows(f"{CATALOG} LIMIT {MAX_CATALOG_ROWS}")
+        except Exception as error:  # noqa: BLE001 - one readable error, as for a query
+            raise SourceError("query_failed", f"PostgreSQL could not list its catalog: {error_text(error)}") from None
+        finally:
+            with contextlib.suppress(Exception):
+                session.rows("ROLLBACK")
+            session.close()
+        relations: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in found:
+            schema, name = str(row["schema"]), str(row["name"])
+            if not self.allows(schema):
+                continue
+            relation = relations.setdefault((schema, name), {
+                "schema": schema, "name": name, "kind": RELATION_KINDS.get(str(row.get("kind")), "table"),
+                "readable": bool(row.get("readable")), "columns": []})
+            if row.get("column_name"):
+                relation["columns"].append({"name": str(row["column_name"]), "type": str(row.get("column_type") or "")})
+        return list(relations.values())
 
     def allows(self, schema: str) -> bool:
         """A query may read this schema: no limit is set, it is listed, or it is metadata."""
         return not self.settings.schemas or schema in self.settings.schemas or schema in METADATA_SCHEMAS
 
-    def check_schemas(self, session: QuerySession, wrapped: str) -> None:
+    def check_schemas(self, session: QuerySession, wrapped: str) -> list[tuple[str, str]]:
         """Refuse the statement when its plan reads a relation outside the schemas Wizard may query. Runs in the
         query's own read-only transaction; EXPLAIN without ANALYZE plans the statement and runs nothing."""
         _, found = session.query(f"EXPLAIN (VERBOSE, FORMAT JSON) {wrapped}")
@@ -237,6 +286,7 @@ class PostgresQuery:
                               "and information_schema for metadata). A view counts by the tables it reads. Use tables "
                               "and views in the allowed schemas, and say so if the answer needs data that is only "
                               "elsewhere.")
+        return plan_relations(plan)
 
     def where_is(self, session: QuerySession, database: str, missing: str) -> str:
         """For "relation ... does not exist": the readable relations with a similar name in this database, and the other

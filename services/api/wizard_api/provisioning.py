@@ -33,6 +33,9 @@ LOCAL_ONLY = frozenset({
     "WIZARD_WEB_DIST", "WIZARD_TRANSCRIPTS_DIR", "WIZARD_GEMINI_CLI_JS",
     "WIZARD_NODE", "WIZARD_GEMINI_FAKE_RESPONSES", "WIZARD_CONTROL_TOKEN", "WIZARD_INSTALL_ROOT",
     "WIZARD_BROWSER_EXECUTABLE",  # a test browser binary: never chosen by a file someone hands out
+    # The person's own portal account, when they set it as two environment variables of their PC (portal_browser.py):
+    # read from the process environment alone, never carried by a file.
+    "WIZARD_PORTAL_SIGN_IN_USER", "WIZARD_PORTAL_SIGN_IN_PASSWORD",
     # The retired kb-publish set-up (decision 2026-11-02): an old .env may still hold these; never in a company file.
     "WIZARD_KB_PUBLISH_REPO", "WIZARD_KB_PUBLISH_TOKEN", "WIZARD_KB_READ_TOKEN",
 })

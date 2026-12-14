@@ -443,7 +443,7 @@ def test_writes_other_hosts_and_forbidden_clicks_are_refused(setup):
 def test_a_sign_in_page_stops_the_read_and_says_how_to_sign_in(setup):
     outcome = call(setup, "portal_run", {"system": "gscm", "steps": [{"action": "goto", "url": "/login"}]})
     assert not outcome.ok and outcome.error_code == "sign_in_required"
-    assert "Settings → Portals" in (outcome.error_message or "")
+    assert "Settings → Portals" in (outcome.error_message or "") and outcome.failure.kind == "authentication"
     picker = call(setup, "portal_run", {"system": "gscm", "steps": [{"action": "goto", "url": "/sso"}]})
     assert not picker.ok and picker.error_code == "sign_in_required", "sign-in text without a password field"
     help_page = call(setup, "portal_run", {"system": "gscm", "steps": [{"action": "goto", "url": "/help"}]})
@@ -586,56 +586,266 @@ def test_the_sign_in_outlives_its_window_and_a_restart():
         shutil.rmtree(root.parent, ignore_errors=True)
 
 
-def test_the_sign_in_check_before_a_question_is_code_in_a_tab_of_its_own(portal_url):
-    """Owner, 13 Nov 2026: before each answer Wizard checks in code (no model) whether the person is still signed in to
-    each portal, so it can ask them to sign in again. The check opens a tab of its own (the page Gemini works on stays
-    where it is), a portal read or found signed in a moment ago is not opened again, one found signed out stays signed
-    out until the person signs in, and closing the sign-in window checks every portal again."""
-    from wizard_connectors.portal_browser import SIGN_IN_AGAIN, SIGN_IN_FRESH_S
+def test_a_check_is_code_in_a_tab_of_its_own_and_only_a_read_that_needed_a_portal_asks(portal_url):
+    """Owner, 14 Dec 2026: no general sign-in request. A check (Settings → Portals) opens a tab of its own and says how
+    each portal stands, and a portal it finds signed out asks nothing. Only a read that met a sign-in Wizard could not
+    renew marks the portal as needing the person; the window they open is for that portal alone, and closing it checks
+    that portal again."""
+    from wizard_connectors.portal_browser import SIGN_IN_AGAIN
     root = Path(tempfile.mkdtemp(prefix="portal-check-", dir=TEST_TMP)) / "portal-browser"
     # GSCM and ASAP are signed in; the Big Data Portal's Superset shows its sign-in page.
     settings = settings_from({"WIZARD_PORTAL_GSCM_URL": portal_url, "WIZARD_PORTAL_ASAP_URL": portal_url + "asap",
                               "WIZARD_PORTAL_BDP_URL": portal_url + "login", "WIZARD_BROWSER_EXECUTABLE": BROWSER})
     assert settings is not None
-    browser = PortalBrowser(settings, root, Headless, SecretBox(force_plain=True))
+    browser = PortalBrowser(settings, root, Headless, SecretBox(force_plain=True), environ={})
     states = lambda state: {p["id"]: p["state"] for p in state["portals"]}  # noqa: E731
     try:
         first = browser.sign_in_state()
         assert states(first) == {"asap": "unknown", "gscm": "unknown", "bdp-superset": "unknown"}
-        assert first["checking"] is False and first["why"] == SIGN_IN_AGAIN and "every now and then" in SIGN_IN_AGAIN
+        assert first["checking"] is False and first["needed"] == [] and first["why"] == SIGN_IN_AGAIN
         gscm = settings.portal("gscm")
         assert gscm is not None
-        browser.execute(gscm, [{"action": "goto", "url": "/report"}], {})  # Gemini's own read, earlier
+        browser.execute(gscm, [{"action": "goto", "url": "/report"}], {})  # Gemini's own read
         assert states(browser.sign_in_state(["gscm"])) == {"gscm": "signed_in"}, "a read that ended on the portal"
-        assert browser.sign_in_due(["gscm", "asap", "bdp"]) == ["asap", "bdp"]
         before = list(Portal.hits)
-        state = browser.check_for_question(["gscm", "asap", "bdp"])
+        browser.check()
+        state = browser.sign_in_state()
         assert states(state) == {"asap": "signed_in", "gscm": "signed_in", "bdp-superset": "signed_out"}
+        assert state["needed"] == [], "signed out, and no read needed it: the person is asked nothing"
         assert state["checked_at"] and not state["checking"] and not state["signing_in"]
         opened = Portal.hits[len(before):]
-        assert "GET /asap" in opened and "GET /login" in opened and "GET /" not in opened, opened
+        assert "GET /asap" in opened and "GET /login" in opened
         assert browser.run(lambda: browser._page.url).endswith("/report"), "the page Gemini works on is left as it was"
         assert browser.run(lambda: len(browser._context.pages)) == 1, "the check's tab is closed again"
-        assert browser.sign_in_due(["gscm", "asap", "bdp"]) == [], "fresh, and signed out until the person signs in"
-        browser._signed = {k: {**v, "at": v["at"] - SIGN_IN_FRESH_S - 1} for k, v in browser._signed.items()}
-        assert browser.sign_in_due(["gscm", "asap", "bdp"]) == ["asap", "gscm"]
-        # A read that meets a sign-in page marks the portal signed out at once.
+        # A read that meets a sign-in page Wizard cannot get past marks the portal as needing the person.
         with pytest.raises(PortalError) as refused:
             browser.execute(gscm, [{"action": "goto", "url": "/login"}], {})
         assert refused.value.code == "sign_in_required" and "yellow bar at the top" in refused.value.message
-        assert states(browser.sign_in_state(["gscm"])) == {"gscm": "signed_out"}
-        # The person signs in: nothing is checked while the window is open, and closing it checks every portal again.
-        browser.begin_sign_in()
-        waiting = browser.check_for_question(["gscm"])
-        assert waiting["signing_in"] is True and states(waiting) == {"gscm": "signed_out"}
+        assert "the portal asked again during the read" in refused.value.message
+        state = browser.sign_in_state()
+        assert state["needed"] == ["gscm"] and states(state)["gscm"] == "signed_out"
+        assert [p["needs_sign_in"] for p in state["portals"] if p["portal"] != "gscm"] == [False, False]
+        # The person signs in: the window is for GSCM alone, and closing it checks GSCM again.
+        browser.begin_sign_in(["gscm"])
+        assert browser.run(lambda: [p.url for p in browser._context.pages]) == [portal_url]
+        assert browser.sign_in_state()["signing_in"] is True
+        before = list(Portal.hits)
         browser.finish_sign_in()
         deadline = time.monotonic() + 60
-        while browser.sign_in_state()["checking"] and time.monotonic() < deadline:
+        while (browser.sign_in_state()["checking"] or browser.sign_in_state()["needed"]) and time.monotonic() < deadline:
             time.sleep(0.2)
-        assert states(browser.sign_in_state()) == {"asap": "signed_in", "gscm": "signed_in", "bdp-superset": "signed_out"}
-        assert browser.sign_in_due(["gscm", "asap", "bdp"]) == []
+        state = browser.sign_in_state()
+        assert states(state)["gscm"] == "signed_in" and state["needed"] == []
+        assert "GET /asap" not in Portal.hits[len(before):], "only the portal the window was for is checked again"
+        assert any("needed it" in h["what"] for h in browser.status()["history"]), "Settings shows why it asked"
     finally:
         browser.shutdown()
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+class SsoPortal(BaseHTTPRequestHandler):
+    """A portal behind single sign-on. Its own session (cookie sid) ends; the identity provider's (cookie idp) lasts
+    longer. Without a portal session the portal sends the browser to the provider, which sends it back after a moment
+    when it still knows the person, and shows its form when it does not."""
+    sessions: set[str] = set()   # portal sessions the server still honours
+    known: set[str] = set()      # identity-provider sessions it still honours
+    posts: list[str] = []        # what was typed into the form, to count attempts
+    hits: list[str] = []
+    WORD = "Open-" + "s" * 9
+    WAIT = ("<title>Company</title><p>Single Sign On</p><p>Session expired, signing you in again.</p>"
+            "<script>setTimeout(() => location.href = '/acs', 2500)</script>")
+    FORM = ("<title>Company sign in</title><p>Single Sign On</p><form method=post action=/idp/login>"
+            "<input type=text name=user><input type=password name=word><button>Sign in</button></form>")
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def cookie(self, name: str) -> str:
+        found = [c.split("=", 1)[1] for c in (self.headers.get("cookie") or "").split("; ") if c.startswith(name + "=")]
+        return found[0] if found else ""
+
+    def send(self, body: str, status: int = 200, headers: list[tuple[str, str]] | None = None) -> None:
+        data = body.encode()
+        self.send_response(status)
+        for key, value in headers or []:
+            self.send_header(key, value)
+        self.send_header("content-type", "text/html")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server's name
+        self.hits.append(self.path)
+        if self.path == "/idp/authorize":
+            self.send(self.WAIT if self.cookie("idp") in self.known else self.FORM)
+        elif self.path == "/acs":  # back from the provider: a new portal session
+            if self.cookie("idp") not in self.known:
+                self.send("", 302, [("location", "/idp/authorize")])
+                return
+            sid = f"s{len(self.sessions) + len(self.hits)}"
+            self.sessions.add(sid)
+            self.send("", 302, [("set-cookie", f"sid={sid}; Path=/; HttpOnly"), ("location", "/")])
+        elif self.cookie("sid") not in self.sessions:
+            self.send("", 302, [("location", "/idp/authorize")])
+        elif self.path == "/report":
+            self.send("<title>Report</title><table><tr><th>MKT</th><th>QTY</th></tr><tr><td>AE</td><td>5</td></tr></table>")
+        else:
+            self.send("<title>GSCM</title><p>Welcome</p>")
+
+    def do_POST(self) -> None:  # noqa: N802
+        body = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
+        self.posts.append(body)
+        if f"word={self.WORD}" in body and "user=owner.name" in body:
+            self.known.add("k1")
+            self.send("", 302, [("set-cookie", "idp=k1; Path=/; HttpOnly"), ("location", "/acs")])
+        else:
+            self.send(self.FORM + "<p>Wrong user name or password.</p>")
+
+
+@pytest.fixture
+def sso() -> Iterator[tuple[str, Any, Path]]:
+    for kept in (SsoPortal.sessions, SsoPortal.known, SsoPortal.posts, SsoPortal.hits):
+        kept.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SsoPortal)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/"
+    root = Path(tempfile.mkdtemp(prefix="portal-sso-", dir=TEST_TMP)) / "portal-browser"
+    settings = settings_from({"WIZARD_PORTAL_GSCM_URL": url, "WIZARD_BROWSER_EXECUTABLE": BROWSER})
+    assert settings is not None
+    yield url, settings, root
+    server.shutdown()
+    shutil.rmtree(root.parent, ignore_errors=True)
+
+
+READ = [{"action": "goto", "url": "/report"}, {"action": "read_table", "selector": "table"}]
+
+
+def test_an_expired_session_is_renewed_by_single_sign_on_and_the_read_runs_again(sso):
+    """Owner, 14 Dec 2026: "wizard keeps asking to re-sign in". A portal session that ended is renewed by single sign-on
+    without anyone, in a few redirects; the check looked 1.5 s after the load, met the provider's page half-way and
+    asked the person. Wizard now waits for the redirects, runs the read again and asks nobody."""
+    url, settings, root = sso
+    SsoPortal.known.add("k1")
+    browser = PortalBrowser(settings, root, Headless, SecretBox(force_plain=True), environ={})
+    gscm = settings.portal("gscm")
+    try:
+        browser.run(lambda: browser._ready_page().context.add_cookies([{"name": "idp", "value": "k1", "url": url}]))
+        first = browser.execute(gscm, READ, {})
+        assert first["outputs"][-1]["value"]["rows"] == [["AE", 5]] and first["recovered"].startswith("GSCM's sign-in had ended")
+        again = browser.execute(gscm, READ, {})
+        assert "recovered" not in again, "signed in: read at once"
+        SsoPortal.sessions.clear()  # the portal ends the session; the provider still knows the person
+        renewed = browser.execute(gscm, READ, {})
+        assert renewed["outputs"][-1]["value"]["rows"] == [["AE", 5]], "the read ran again once the sign-in was back"
+        assert "single sign-on renewed it" in renewed["recovered"] and "stopped" not in renewed
+        assert SsoPortal.posts == [], "nothing was typed anywhere"
+        state = browser.sign_in_state()
+        assert state["needed"] == [] and state["portals"][0]["state"] == "signed_in"
+        SsoPortal.sessions.clear()
+        checked = browser.check()["portals"][0]
+        assert checked["state"] == "signed_in", "the check waits for single sign-on too, instead of calling it signed out"
+        assert any("single sign-on renewed it" in h["what"] for h in browser.status()["history"])
+    finally:
+        browser.shutdown()
+
+
+def test_the_saved_account_is_typed_once_and_a_refused_one_never_again(sso):
+    """Owner, 14 Dec 2026: Wizard signs in by itself and tells the person only when that fails. The account is the
+    person's choice (Settings → Portals, or two environment variables of the PC), kept in the secret store, typed by
+    code into the provider's form once, and never typed again after a portal refused it (a wrong password repeated
+    would lock the account)."""
+    from wizard_connectors.portal_browser import ENV_ACCOUNT
+    url, settings, root = sso
+    box = SecretBox(force_plain=True)
+    browser = PortalBrowser(settings, root, Headless, box, environ={})
+    gscm = settings.portal("gscm")
+    try:
+        with pytest.raises(PortalError) as asked:
+            browser.execute(gscm, READ, {})
+        assert asked.value.code == "sign_in_required" and "no account is saved" in asked.value.message
+        assert SsoPortal.posts == [] and browser.sign_in_state()["needed"] == ["gscm"]
+
+        browser.set_account("owner.name", "not-the-word")
+        with pytest.raises(PortalError) as refused:
+            browser.execute(gscm, READ, {})
+        assert refused.value.code == "sign_in_required" and "did not let the saved account in" in refused.value.message
+        assert len(SsoPortal.posts) == 1, "typed once"
+        paused = browser.account_state()
+        assert paused["on"] is False and "did not let the saved account in" in paused["paused"]["why"]
+        with pytest.raises(PortalError) as held:
+            browser.execute(gscm, READ, {})
+        assert "is not used since a portal refused it" in held.value.message
+        assert len(SsoPortal.posts) == 1, "a refused account is not typed a second time"
+
+        browser.set_account("owner.name", SsoPortal.WORD)  # the person corrects it
+        assert browser.account_state()["on"] is True
+        read = browser.execute(gscm, READ, {})
+        assert read["outputs"][-1]["value"]["rows"] == [["AE", 5]]
+        assert "Wizard signed in with the account saved in Settings" in read["recovered"]
+        assert len(SsoPortal.posts) == 2 and browser.sign_in_state()["needed"] == []
+        seen = json.dumps([read, browser.status(), [h for h in browser._history]])
+        assert SsoPortal.WORD not in seen and "not-the-word" not in seen, "never in a result, the status or the history"
+        assert SsoPortal.WORD not in (root / "sign-in.json").read_text(encoding="utf-8")
+        assert SsoPortal.WORD in (box.read(root / "sign-in-account.bin") or ""), "only in the secret store"
+    finally:
+        browser.shutdown()
+    # The PC's environment variables, when nothing is saved in Settings.
+    for kept in (SsoPortal.sessions, SsoPortal.known):
+        kept.clear()
+    other = PortalBrowser(settings, root.parent / "other", Headless, box,
+                          environ={ENV_ACCOUNT[0]: "owner.name", ENV_ACCOUNT[1]: SsoPortal.WORD})
+    try:
+        assert other.account_state()["source"] == "environment"
+        assert other.execute(gscm, READ, {})["outputs"][-1]["value"]["rows"] == [["AE", 5]]
+    finally:
+        other.shutdown()
+
+
+class KeptPortal(Portal):
+    hits: list[str] = []  # its own: the module's other browser touches the shared portal meanwhile
+
+
+def test_a_portal_in_use_is_kept_signed_in_and_a_lost_browser_is_started_again(monkeypatch):
+    """A portal read lately is touched every few minutes so it does not end the sign-in for inactivity, and the
+    browser stays up meanwhile; a portal nobody read is left alone. A browser that went away (closed, crashed) is
+    started again by the next read."""
+    from wizard_connectors import portal_browser
+    monkeypatch.setattr(portal_browser, "KEEP_ALIVE_S", 0.3)
+    monkeypatch.setattr(portal_browser, "IDLE_CLOSE_S", 0.5)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(KeptPortal, directory=str(Path(__file__).parent)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    portal_url = f"http://127.0.0.1:{server.server_port}/"
+    Portal = KeptPortal  # noqa: N806 - the hits read below are this portal's
+    root = Path(tempfile.mkdtemp(prefix="portal-keep-", dir=TEST_TMP)) / "portal-browser"
+    settings = settings_from({"WIZARD_PORTAL_GSCM_URL": portal_url, "WIZARD_PORTAL_ASAP_URL": portal_url + "asap",
+                              "WIZARD_BROWSER_EXECUTABLE": BROWSER})
+    assert settings is not None and settings.keep_signed_in_h == 8
+    browser = PortalBrowser(settings, root, Headless, SecretBox(force_plain=True), environ={})
+    gscm = settings.portal("gscm")
+    try:
+        browser.execute(gscm, [{"action": "goto", "url": "/report"}], {})
+        before = len(Portal.hits)
+        time.sleep(2.5)
+        touched = Portal.hits[before:]
+        assert touched.count("GET /") >= 2 and "GET /asap" not in touched, touched
+        assert browser.status()["running"], "the browser stays up while a portal is in use"
+        browser.run(lambda: browser._context.close())  # the browser goes away under Wizard
+        again = browser.execute(gscm, [{"action": "goto", "url": "/report"}, {"action": "read_table", "selector": "table"}], {})
+        assert again["outputs"][-1]["value"]["rows"] == [[1]], "started again, and read"
+    finally:
+        browser.shutdown()
+    off = settings_from({"WIZARD_PORTAL_GSCM_URL": portal_url, "WIZARD_PORTAL_KEEP_SIGNED_IN_H": "0",
+                         "WIZARD_BROWSER_EXECUTABLE": BROWSER})
+    assert off is not None and off.keep_signed_in_h == 0
+    quiet = PortalBrowser(off, root.parent / "off", Headless, SecretBox(force_plain=True), environ={})
+    try:
+        quiet.execute(off.portal("gscm"), [{"action": "goto", "url": "/report"}], {})
+        before = len(Portal.hits)
+        time.sleep(2)
+        assert Portal.hits[before:] == [] and not quiet.status()["running"], "switched off: nothing touched, browser closed"
+    finally:
+        quiet.shutdown()
+        server.shutdown()
         shutil.rmtree(root.parent, ignore_errors=True)
 
 

@@ -161,14 +161,20 @@ class PortalSettings:
     extra_hosts: tuple[str, ...] = ()
     # Tests and Linux development only: a Chromium binary instead of the installed Chrome or Edge.
     executable: str | None = None
+    # Hours after a portal was last read during which Wizard keeps its sign-in going (a GET of its start page every few
+    # minutes, the browser left running); 0: off (WIZARD_PORTAL_KEEP_SIGNED_IN_H).
+    keep_signed_in_h: int = 8
 
     def portal(self, portal_id: str) -> Portal | None:
         return next((p for p in self.portals if p.id == portal_id), None)
 
 
+MAX_KEEP_SIGNED_IN_H = 16
+
+
 def settings_from(values: dict[str, str | None]) -> PortalSettings | None:
-    """Portals from WIZARD_PORTAL_*_URL, WIZARD_BROWSER, WIZARD_PORTAL_HOSTS and WIZARD_BROWSER_EXECUTABLE; None when
-    no portal is configured."""
+    """Portals from WIZARD_PORTAL_*_URL, WIZARD_BROWSER, WIZARD_PORTAL_HOSTS, WIZARD_PORTAL_KEEP_SIGNED_IN_H and
+    WIZARD_BROWSER_EXECUTABLE; None when no portal is configured."""
     portals = []
     for portal_id, (name, key) in KNOWN.items():
         if portal_id in PARTS:
@@ -193,7 +199,10 @@ def settings_from(values: dict[str, str | None]) -> PortalSettings | None:
             raise PortalConfigError(f"WIZARD_PORTAL_HOSTS: {raw.strip()} is not a host name or *.domain wildcard")
         hosts.append(host)
     executable = (values.get("WIZARD_BROWSER_EXECUTABLE") or "").strip() or None
-    return PortalSettings(tuple(portals), channel, tuple(hosts), executable)
+    keep = (values.get("WIZARD_PORTAL_KEEP_SIGNED_IN_H") or "8").strip()
+    if not keep.isdigit() or int(keep) > MAX_KEEP_SIGNED_IN_H:
+        raise PortalConfigError(f"WIZARD_PORTAL_KEEP_SIGNED_IN_H must be a number of hours from 0 to {MAX_KEEP_SIGNED_IN_H}")
+    return PortalSettings(tuple(portals), channel, tuple(hosts), executable, int(keep))
 
 
 def _address_setting(values: dict[str, str | None], key: str) -> str:

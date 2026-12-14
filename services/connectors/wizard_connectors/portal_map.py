@@ -24,9 +24,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import portals
+from . import mapping_health, portals
 from .content import _secrets
 from .knowledge import terms
+from .mapping_health import MappingLedger
 
 FORMAT = 1
 STATUSES = ("todo", "mapped", "partial", "failed", "skipped")
@@ -51,6 +52,10 @@ TO_CONFIGURE_LIMIT = 15
 # Saved scripts travel with the map (owner's run of 3 Nov 2026: the map named a script that was on no PC that read it,
 # and the run spent a step finding that out). portal_save_script keeps a copy here, so every PC with the map can run it.
 MAX_SCRIPTS = 1000
+SCRIPT_HISTORY = 6       # earlier versions of a shared script remembered (version, digest, date), not their steps
+# What a report's entry holds as lists of named things: a save adds to them and updates the ones it names again, and
+# never drops what an earlier round read (owner, 14 Dec 2026: "merge newly discovered metadata incrementally").
+MERGED = {"filters": "name", "data": "dataset", "views": "name", "requests": "name"}
 
 
 def now() -> str:
@@ -90,8 +95,10 @@ Writer = Callable[[Mapping[str, bytes | None], str], Published]
 
 class PortalMaps:
     def __init__(self, local: Path, published: Path | None = None, writer: Writer | None = None,
-                 names: dict[str, str] | None = None, repo_prefix: str = ""):
+                 names: dict[str, str] | None = None, repo_prefix: str = "", ledger: MappingLedger | None = None):
         self.local = local
+        # What reads of each report came to on this PC (mapping_health.py); None in a Wizard that keeps none.
+        self.ledger = ledger
         self.published = published  # the knowledge base's portal-maps folder, when one is synced
         self.writer = writer
         self.names = names or {}
@@ -154,6 +161,42 @@ class PortalMaps:
         grouping switches) were never explored: no `views`, not even an empty list saying there are none."""
         return [r for r in data["reports"] if r.get("status") in ROUTED and not isinstance(r.get("views"), list)]
 
+    # Maturity: what each mapping is proven to be (mapping_health.py) -------------------------------------------------
+    def maturity(self, system: str, report: dict[str, Any], scripts: set[str] | None = None) -> dict[str, Any]:
+        """The report's maturity state with its evidence, from its entry, the scripts the map keeps (and `scripts`,
+        the ones saved on this PC) and what its reads came to."""
+        known = set(self.script_names(system)) | (scripts or set())
+        health = self.ledger.entry(system, f"report:{report['id']}") if self.ledger is not None else None
+        return mapping_health.report_maturity(report, known, health)
+
+    def maturities(self, system: str, scripts: set[str] | None = None) -> dict[str, dict[str, Any]]:
+        data = self.load(system)
+        known = {str(s["name"]) for s in data.get("scripts") or [] if isinstance(s, dict) and s.get("name")} | (scripts or set())
+        targets = self.ledger.targets(system) if self.ledger is not None else {}
+        return {r["id"]: mapping_health.report_maturity(r, known, targets.get(f"report:{r['id']}"))
+                for r in data["reports"] if isinstance(r, dict) and r.get("id")}
+
+    def verified(self, report: dict[str, Any] | None) -> bool:
+        """Wizard itself proved one of the report's requests, or its reply matched a reference."""
+        if not report:
+            return False
+        check = report.get("reply_check")
+        return any(isinstance(q, dict) and q.get("proven") for q in report.get("requests") or []) or (
+            isinstance(check, dict) and check.get("verdict") == "MATCH")
+
+    def frontier(self, system: str, limit: int = 40, scripts: set[str] | None = None) -> list[dict[str, Any]]:
+        """Where exploration goes on: the reports below verified, the ones nearest to it first, each with the step that
+        moves it up. A round continues from here, so nothing an earlier round proved is done again."""
+        states = self.maturities(system, scripts)
+        order = {state: index for index, state in enumerate(
+            (mapping_health.STALE, mapping_health.EXECUTABLE, mapping_health.INSPECTED, mapping_health.IDENTIFIED,
+             mapping_health.DISCOVERED))}
+        waiting = [(order[states[r["id"]]["state"]], r) for r in self.load(system)["reports"]
+                   if r.get("status") != "skipped" and states.get(r["id"], {}).get("state") in order]
+        waiting.sort(key=lambda pair: pair[0])
+        return [{"id": r["id"], "name": r.get("name"), "menu_id": r.get("menu_id"),
+                 "maturity": states[r["id"]]["state"], "next": states[r["id"]].get("next")} for _, r in waiting[:limit]]
+
     def to_configure(self, system: str, limit: int = TO_CONFIGURE_LIMIT) -> list[dict[str, Any]]:
         return [{"id": r["id"], "name": r.get("name"), "menu_id": r.get("menu_id"),
                  **{k: r[k] for k in ("open", "script") if r.get(k)},
@@ -167,6 +210,7 @@ class PortalMaps:
         return {"system": system, "updated": data.get("updated"), "has_overview": bool(data.get("overview")),
                 "topics": len(data["topics"]), "reports": len(data["reports"]), **{f"reports_{k}": v for k, v in counts.items()},
                 "reports_to_route": len(self.unrouted(data)), "reports_to_configure": len(self.unviewed(data)),
+                "maturity": mapping_health.count_states(m["state"] for m in self.maturities(system).values()),
                 "published": data.get("published"), "source": self._source(system),
                 "can_publish": self.writer is not None}
 
@@ -181,14 +225,18 @@ class PortalMaps:
         topics = [{"id": t["id"], "title": t.get("title"), **({"text": t.get("text")} if topics_chars <= TOPICS_INLINE else {})}
                   for t in data["topics"]]
         ready = [r for r in data["reports"] if r.get("status") in ("mapped", "partial")]
+        states = self.maturities(system)
         index = [{"id": r["id"], "name": r.get("name"), "path": " > ".join(r.get("path") or []), "status": r.get("status"),
+                  "maturity": states[r["id"]]["state"],
                   **({"fast": True} if any(q.get("verified") for q in r.get("requests") or []) or r.get("script") else {}),
                   **({"proven": True} if any(q.get("proven") for q in r.get("requests") or []) else {}),
                   **({"script": r["script"]} if r.get("script") else {}),
                   **({"reply_check": r["reply_check"].get("verdict")} if isinstance(r.get("reply_check"), dict) else {})}
                  for r in ready[:INDEX_LIMIT]]
         out: dict[str, Any] = {"updated": data.get("updated"), "overview": data.get("overview") or None, "topics": topics,
-                               "counts": counts, "reports": index}
+                               "counts": counts,
+                               "maturity": mapping_health.count_states(m["state"] for m in states.values()),
+                               "reports": index}
         if len(ready) > INDEX_LIMIT:
             out["more_reports"] = f"{len(ready) - INDEX_LIMIT} more mapped reports: find them with portal_map(find=...)."
         if topics_chars > TOPICS_INLINE:
@@ -254,11 +302,15 @@ class PortalMaps:
              reports: list[dict[str, Any]] | None = None, remove: list[str] | None = None,
              note: str | None = None) -> dict[str, Any]:
         """Merge what Gemini learned into the map: the overview replaces the old one, topics and reports are added or
-        updated by id (only the fields given change), `remove` drops reports by id."""
+        updated by id (only the fields given change), `remove` drops reports by id. A report's filters, data, views
+        and requests are merged by name: what a save names again is updated, what it does not name stays. A report
+        Wizard verified is never lowered by a save: its status does not go down, an empty value does not erase what it
+        holds, and `remove` leaves it in the map (`kept_verified` says which)."""
         with self._lock:
             data = self.load(system)
             stamp = now()
             added, updated = [], []
+            kept_verified: list[str] = []
             if overview is not None:
                 data["overview"] = clean(overview.strip())
             for topic in topics or []:
@@ -282,6 +334,15 @@ class PortalMaps:
                     by_id[entry["id"]] = entry
                     added.append(entry["id"])
                 else:
+                    if self.verified(old):
+                        if _lower(report.get("status"), old.get("status")):
+                            kept_verified.append(f"{old['id']}: status stays {old.get('status')} (not {report['status']})")
+                            report.pop("status")
+                        # An empty value never erases what a verified report holds.
+                        report = {k: v for k, v in report.items() if v not in ("", [], {}) or k == "views"}
+                    for key, name in MERGED.items():
+                        if isinstance(report.get(key), list) and isinstance(old.get(key), list):
+                            report[key] = _merge(old[key], report[key], name)
                     old.update(report, updated=stamp)
                     updated.append(old["id"])
             routed = [r["id"] for r in reports or [] if any(k in r for k in ROUTING)]
@@ -289,6 +350,9 @@ class PortalMaps:
                 by_id[report_id]["routed"] = stamp
             self._check_targets(system, data, routed)
             gone = set(remove or [])
+            held = {r["id"] for r in data["reports"] if r["id"] in gone and self.verified(r)}
+            kept_verified += [f"{report_id}: not removed, Wizard verified it" for report_id in sorted(held)]
+            gone -= held
             if gone:
                 data["reports"] = [r for r in data["reports"] if r["id"] not in gone]
             if note:
@@ -296,7 +360,43 @@ class PortalMaps:
             data["updated"] = stamp
             data["name"] = self.names.get(system, data.get("name") or system)
             self._write(system, data)
-            return {"added": added, "updated": updated, "removed": sorted(gone), "counts": self.counts(data)}
+            return {"added": added, "updated": updated, "removed": sorted(gone), "counts": self.counts(data),
+                    **({"kept_verified": kept_verified} if kept_verified else {})}
+
+    def discover(self, system: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
+        """Add the reports a platform's own menu lists (portal_discover) that the map does not hold yet, as todo; for
+        the ones it holds, only fill in a name, menu id or path that is missing. Nothing the map holds is changed or
+        removed, so a menu read that came back short never costs what was mapped."""
+        with self._lock:
+            data = self.load(system)
+            stamp = now()
+            added, filled, known = [], [], 0
+            listed = set()
+            for entry in entries:
+                entry = clean({k: v for k, v in entry.items() if v not in (None, "", [])})
+                old = _match(data["reports"], str(entry["id"])) or (
+                    _match(data["reports"], str(entry["menu_id"])) if entry.get("menu_id") else None)
+                if old is None:
+                    if len(data["reports"]) >= MAX_REPORTS:
+                        raise MapError(f"The map already has {MAX_REPORTS} reports.")
+                    data["reports"].append({"status": "todo", **entry, "discovered": stamp, "updated": stamp})
+                    added.append(entry["id"])
+                    listed.add(entry["id"])
+                    continue
+                known += 1
+                listed.add(old["id"])
+                missing = {k: entry[k] for k in ("name", "menu_id", "path") if entry.get(k) and not old.get(k)}
+                if missing:
+                    old.update(missing, updated=stamp)
+                    filled.append(old["id"])
+            not_listed = [r["id"] for r in data["reports"] if r["id"] not in listed and r.get("status") in ROUTED]
+            if added or filled:
+                data["log"] = [*data.get("log", []), {"at": stamp, "note": f"Discovered from the menu: {len(added)} new "
+                                                                            f"report(s), {len(filled)} completed."}][-MAX_LOG:]
+                data["updated"] = stamp
+                data["name"] = self.names.get(system, data.get("name") or system)
+                self._write(system, data)
+            return {"added": added, "filled": filled, "known": known, "not_listed": not_listed}
 
     def proven(self, system: str, report_id: str) -> list[dict[str, Any]]:
         """The report's requests Wizard itself proved (portal_prove_request), with their proof."""
@@ -329,18 +429,35 @@ class PortalMaps:
             report["updated"] = data["updated"] = now()
             self._write(system, data)
 
-    def keep_script(self, system: str, script: dict[str, Any]) -> None:
+    def keep_script(self, system: str, script: dict[str, Any], validated: dict[str, Any] | None = None) -> dict[str, Any]:
         """Keep a saved script in the map, replacing one of the same name: its steps, parameters and description (no
-        rows; secrets removed like everything in the map)."""
+        rows; secrets removed like everything in the map). Each change of what it does is a new version: the entry
+        carries its version, the digest of its steps and parameters, when Wizard validated it (a run that returned
+        rows) and the versions before it (number, digest and date, not their steps). Returns the entry kept."""
         with self._lock:
             data = self.load(system)
+            old = next((s for s in data.get("scripts") or [] if isinstance(s, dict) and s.get("name") == script["name"]), None)
             kept = [s for s in data.get("scripts") or [] if isinstance(s, dict) and s.get("name") != script["name"]]
             if len(kept) >= MAX_SCRIPTS:
                 raise MapError(f"The map already keeps {MAX_SCRIPTS} scripts: reuse one.")
             entry = clean({k: script[k] for k in ("name", "description", "steps", "params") if k in script})
-            data["scripts"] = [*kept, {**entry, "updated": now()}]
+            digest = mapping_health.script_digest(entry)
+            history = list((old or {}).get("history") or [])
+            version = int((old or {}).get("version") or (1 if old else 0))
+            if old is None or (old.get("digest") or mapping_health.script_digest(old)) != digest:
+                if old is not None:
+                    history.append({"version": version, "digest": old.get("digest") or mapping_health.script_digest(old),
+                                    "until": now()})
+                version = max(version, int(script.get("version") or 0) - 1) + 1
+            entry.update(version=version, digest=digest, updated=now())
+            if validated or (old or {}).get("validated") and (old or {}).get("digest") == digest:
+                entry["validated"] = clean(validated or old["validated"])  # type: ignore[index]
+            if history:
+                entry["history"] = history[-SCRIPT_HISTORY:]
+            data["scripts"] = [*kept, entry]
             data["updated"] = now()
             self._write(system, data)
+            return dict(entry)
 
     def route(self, system: str, reports: list[dict[str, Any]], note: str | None = None) -> dict[str, Any]:
         """Add business routing to reports already in the map, and nothing else. use_for, not_for and definitions are
@@ -448,6 +565,39 @@ class MapError(ValueError):
     pass
 
 
+RANK = {"todo": 0, "failed": 0, "skipped": 0, "partial": 1, "mapped": 2}
+
+
+def _lower(new: Any, old: Any) -> bool:
+    """A status below the one the report has."""
+    return new is not None and RANK.get(str(new), 0) < RANK.get(str(old or "todo"), 0)
+
+
+def _merge(old: list[Any], new: list[Any], key: str) -> list[Any]:
+    """Named things merged: the ones given again are updated field by field (a request Wizard proved is never
+    replaced by one it did not), new ones are added, the rest stay in place."""
+    out = [dict(item) if isinstance(item, dict) else item for item in old]
+    where = {item.get(key): index for index, item in enumerate(out) if isinstance(item, dict) and item.get(key)}
+    for item in new:
+        index = where.get(item.get(key)) if isinstance(item, dict) else None
+        if index is None:
+            out.append(item)
+            if isinstance(item, dict) and item.get(key):
+                where[item[key]] = len(out) - 1
+        elif out[index].get("proven") and not item.get("proven"):
+            # The same name, another request: Wizard's proof stays; the new one is kept beside it when it differs.
+            if any(item.get(k) != out[index].get(k) for k in ("url", "method", "body")):
+                beside = f"{item[key]} (not proven)"
+                if beside in where:
+                    out[where[beside]] = {**item, key: beside}
+                else:
+                    out.append({**item, key: beside})
+                    where[beside] = len(out) - 1
+        else:
+            out[index] = {**out[index], **{k: v for k, v in item.items() if v is not None}}
+    return out
+
+
 def _match(reports: list[dict[str, Any]], report_id: str) -> dict[str, Any] | None:
     key = report_id.strip().lower()
     return next((r for r in reports if r["id"] == key or str(r.get("menu_id") or "").lower() == key), None)
@@ -468,7 +618,9 @@ def render(data: dict[str, Any]) -> str:
         lines += [f"## {topic.get('title') or topic['id']}", "", str(topic.get("text") or ""), ""]
     if data.get("scripts"):
         lines += ["## Saved scripts", ""]
-        lines += [f"- `{item.get('name')}`: {item.get('description') or ''}".rstrip(": ")
+        lines += [f"- `{item.get('name')}`" + (f" (version {item['version']})" if item.get("version") else "")
+                  + (f": {item['description']}" if item.get("description") else "")
+                  + (f" Validated {str(item['validated'].get('at', ''))[:10]}." if isinstance(item.get("validated"), dict) else "")
                   for item in data["scripts"] if isinstance(item, dict)]
         lines.append("")
     lines += ["## Reports", ""]
@@ -478,6 +630,9 @@ def render(data: dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"- id `{report['id']}`" + (f", menu `{report['menu_id']}`" if report.get("menu_id") else "")
                      + (f", path {path}" if path else ""))
+        known = {str(item.get("name")) for item in data.get("scripts") or [] if isinstance(item, dict)}
+        state = mapping_health.report_maturity(report, known)
+        lines.append(f"- Maturity: {state['state']}" + (f" ({'; '.join(state['evidence'][-2:])})" if state["evidence"] else ""))
         if report.get("summary"):
             lines.append(f"- {report['summary']}")
         if report.get("use_for"):

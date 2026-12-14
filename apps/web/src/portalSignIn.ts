@@ -1,25 +1,32 @@
 import {useSyncExternalStore} from 'react';
 import type {PortalSignInState} from './types';
 
-/** Whether the person is still signed in to each portal, shared by the yellow bar at the top, the stage and Settings →
- * Portals (owner, 13 Nov 2026: docs/decisions/2026-11-13-portal-sign-in-check.md). Wizard checks in code, never with
- * Gemini: each question checks the portals it may read (its card's portal_sign_in event), and GET /api/v1/portals says
- * how all of them stand. */
+/** How the sign-in to each portal stands, shared by the yellow bar at the top, the stage and Settings → Portals (owner,
+ * 14 Dec 2026: docs/decisions/2026-12-14-portal-sign-in-by-itself.md). Wizard keeps a sign-in going and renews it by
+ * itself; nothing is checked before a question. Only a read that needed a portal and could not get in asks the person
+ * (its card's portal_sign_in event), and only for that portal. GET /api/v1/portals says how all of them stand. */
 export type SignInResult = PortalSignInState['portals'][number];
 export type PortalStanding = SignInResult['state'] | 'checking';
 
-/** The applications whose sign-in has ended: the person signs in to these again. */
-export function signedOut(state: PortalSignInState | null | undefined): SignInResult[] {
-  return state?.portals.filter(p => p.state === 'signed_out') ?? [];
+/** The applications a read needed and could not sign in to: the person signs in to these, and to no other. A portal
+ * that is merely signed out, which no read asked for, is not among them. */
+export function needsSignIn(state: PortalSignInState | null | undefined): SignInResult[] {
+  return state?.portals.filter(p => p.needs_sign_in) ?? [];
 }
 
-/** How one portal (a system on the stage) stands: being checked, signed out when any of its applications is, can't be
- * reached, signed in when all are; null when Wizard has nothing on it (not a portal, or no check yet). */
+/** The portals (system ids) the sign-in window opens for: the ones a read needed. */
+export function neededPortals(state: PortalSignInState | null | undefined): string[] {
+  return Array.from(new Set(needsSignIn(state).map(p => p.portal)));
+}
+
+/** How one portal (a system on the stage) stands: being checked, signed out when a read needed it and could not get
+ * in, can't be reached, signed in when all its applications are; null when Wizard has nothing to say of it (not a
+ * portal, not read yet, or signed out without any read having needed it). */
 export function standing(state: PortalSignInState | null | undefined, portal: string): PortalStanding | null {
   const parts = state?.portals.filter(p => p.portal === portal) ?? [];
   if (!parts.length) return null;
   if (parts.some(p => p.checking)) return 'checking';
-  if (parts.some(p => p.state === 'signed_out')) return 'signed_out';
+  if (parts.some(p => p.needs_sign_in)) return 'signed_out';
   if (parts.some(p => p.state === 'unreachable')) return 'unreachable';
   if (parts.every(p => p.state === 'signed_in')) return 'signed_in';
   return null;
@@ -31,8 +38,7 @@ export function names(results: SignInResult[]): string {
   return all.length <= 1 ? all.join('') : `${all.slice(0, -1).join(', ')} and ${all[all.length - 1]}`;
 }
 
-/** A newer reading folded into what is known: a question's check names only its own portals, so the others keep what
- * Wizard found before. */
+/** A newer reading folded into what is known: portals it does not name keep what Wizard found before. */
 export function merge(known: PortalSignInState | null, next: PortalSignInState): PortalSignInState {
   if (!known) return next;
   const ids = new Set(next.portals.map(p => p.id));
