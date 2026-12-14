@@ -16,7 +16,7 @@ namespace WizardBar
     /// rests (and twinkles his staff now and then), drops down and waves when the pointer is on the tab, casts when it is
     /// clicked, acts out what Wizard is doing while a question runs (the page tells: reading, searching, writing...), hops
     /// when the answer is ready and fizzles when the service stopped. The tab turns yellow while a company portal has ended
-    /// the person's sign-in (the page tells, from Wizard's check before each answer) until they sign in again. A file
+    /// the person's sign-in (the page tells, when a read needed one and Wizard could not sign in by itself) until they sign in again. A file
     /// dragged onto the tab is attached to the
     /// conversation. It stays above other windows, never takes the keyboard focus, steps aside for full-screen apps and
     /// slide shows, and can be dragged along the top edge.</summary>

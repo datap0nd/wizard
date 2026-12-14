@@ -58,7 +58,8 @@ application by its full address; a `/path` then stays on the application the pag
 A failed query stops its step with `SQL Lab: <method> <path> answered <status> <Superset's error type> (issue <code>):
 <Superset's message>`, then what to do:
 
-- **Not signed in** (401, or a sign-in page): the person signs in again in Settings → Portals.
+- **Not signed in** (401, or a sign-in page): Wizard renews the sign-in by itself where it can; when the call still
+  fails with `sign_in_required`, the person signs in again (the yellow bar, or Settings → Portals).
 - **No permission** (403, or a `..._SECURITY_ACCESS_ERROR`): the person has no access to that database or table. Say
   so; access is requested in the information catalog, not in Wizard.
 - **Not served at either address** (404 at both): Superset's address in Settings → Portals is wrong, or SQL Lab is off.

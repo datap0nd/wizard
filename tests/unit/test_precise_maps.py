@@ -46,7 +46,7 @@ def test_only_wizard_marks_a_request_verified_and_a_report_mapped(tmp_path: Path
         {"id": "db4009", "requests": [{**REQUEST, "name": "detail", "body": "SSV:utf-8\x1eother:string=1"}]}]}, context)
     assert other.ok
     kept = context.services.portal_maps.report("gscm", "db4009")["requests"]
-    assert [(q["name"], q["verified"]) for q in kept] == [("detail", False), ("search", True)], "a save never drops a proof"
+    assert [(q["name"], q["verified"]) for q in kept] == [("search", True), ("detail", False)], "a save never drops a proof"
     index = registry.execute("portal_map", {"system": "gscm"}, context).data["reports"][0]
     assert index["proven"] is True
 

@@ -22,7 +22,7 @@ import {VisualBlock} from './VisualBlock';
 import {VisualEnvContext} from '@/visualEnv';
 import {wizardVisualEnv} from '@/wizardVisualEnv';
 import mark from '@/assets/wizard-mark.svg';
-import type {Cadence, RunView, Schedule} from '@/types';
+import type {Cadence, RunOutcome, RunView, Schedule} from '@/types';
 
 const FEEDBACK = [
   ['wrong_source', 'Wrong source'], ['mismatched_period', 'Mismatched period'], ['wrong_arithmetic', 'Wrong arithmetic'],
@@ -66,6 +66,22 @@ function Elapsed({since}: {since: string}) {
   return <span className="ml-auto text-xs tabular-nums text-ink-3" role="timer" aria-label="Time so far" data-testid="elapsed">
     {clock(now - new Date(since).getTime())}
   </span>;
+}
+
+/** Whether what was asked was read, when it was not all of it (owner, 14 Dec 2026): partly completed or blocked, with
+ * each source that did not return its data and why. Wizard works it out from the tools' results; a completed answer
+ * shows nothing. */
+function OutcomeNote({outcome}: {outcome: RunOutcome | null}) {
+  if (!outcome || outcome.state === 'completed') return null;
+  const blocked = outcome.state === 'blocked';
+  return (
+    <div className={cn('flex gap-2 rounded-xl border px-4 py-2 text-[13px]', blocked ? 'border-danger-line bg-danger-soft text-danger' : 'border-warn-line bg-warn-soft text-warn')}
+      role="status" data-testid="run-outcome" data-state={outcome.state}>
+      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+      <p><strong>{outcome.said}.</strong> {blocked ? 'None of the sources this answer tried returned data' : 'Some of what this answer tried to read did not come back'}
+        {outcome.why.length ? `: ${outcome.why.join('; ')}.` : '.'}</p>
+    </div>
+  );
 }
 
 function CheckPanel({run}: {run: RunView}) {
@@ -175,6 +191,7 @@ export const RunCard = memo(function RunCard({run, onEvidence, onCheck, onCancel
         <SystemsStage run={run} onEvidence={id => onEvidence(run, id)} />
         <SteerNotes run={run} />
         <ActivityTimeline run={run} onEvidence={id => onEvidence(run, id)} />
+        {run.status === 'succeeded' && <OutcomeNote outcome={run.outcome} />}
         <VisualEnvContext.Provider value={visualEnv}>
           {text && <AnswerMarkdown text={text} visuals={run.visuals} streaming={running} onEvidence={id => onEvidence(run, id)} />}
           {loose.map(v => <VisualBlock key={v.id} visual={v} onEvidence={id => onEvidence(run, id)} />)}

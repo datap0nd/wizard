@@ -77,7 +77,8 @@ What Metronome learned driving ASAP (data_governance `app/flow_worker.py`, `app/
 ## Sign-in
 
 `/expiredSession` followed by the company sign-in page means the session ended; a visible password field means a
-sign-in page. Stop and ask the person to sign in again (general guide). Never type credentials.
+sign-in page. Wizard renews it by itself where it can and runs your steps again; when the call still fails with
+`sign_in_required`, stop and ask the person to sign in again (general guide). Never type credentials.
 
 ## Never
 

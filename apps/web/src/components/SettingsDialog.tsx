@@ -6,6 +6,7 @@ import {inHost, toHost} from '@/host';
 import {cn} from '@/lib/utils';
 import {Button} from './ui/button';
 import {Dialog, DialogContent} from './ui/dialog';
+import {MappingHealthPanel} from './MappingHealth';
 import {PortalSignIn} from './PortalSignIn';
 import {SourceOrder} from './SourceOrder';
 import {PromptQueuePanel} from './PromptQueuePanel';
@@ -69,6 +70,7 @@ export function SettingsDialog({open, onClose, onSaved, boot, onAccount, setup: 
   const [editingSecret, setEditingSecret] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
   const [promptsOpen, setPromptsOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -255,6 +257,12 @@ export function SettingsDialog({open, onClose, onSaved, boot, onAccount, setup: 
             <Section id="prompts" title="Prompt queue" onToggle={setPromptsOpen}
               about="Paste many prompts at once: Wizard asks them one after another, each in a chat of its own, and tries one that fails again up to twice. Run it overnight.">
               <PromptQueuePanel active={promptsOpen} />
+            </Section>
+          )}
+          {view && developer && (
+            <Section id="mapping-health" title="Mapping health" onToggle={setHealthOpen}
+              about="How well Wizard knows each platform: the reports and datasets by maturity (discovered to verified, stale, blocked), the last verification, how reads went and the failures still open.">
+              <MappingHealthPanel active={healthOpen} />
             </Section>
           )}
           {view && developer && (

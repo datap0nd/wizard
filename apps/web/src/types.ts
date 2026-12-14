@@ -542,6 +542,30 @@ export interface PortalStatus {
   maps?: Record<string, PortalMapStatus>;
   mapping?: PortalMapping | null;
   sign_in?: PortalSignInState;
+  /** The account Wizard signs in to the portals with by itself, when the person saved one. Never the password. */
+  account?: PortalAccount;
+  /** Hours Wizard keeps a portal's sign-in going after its last read (0: off). */
+  keep_signed_in_h?: number;
+  /** What ended a sign-in and what Wizard did about it, newest first. */
+  history?: {at: string; portal: string; what: string}[];
+}
+
+/** The account Wizard types into a portal's sign-in form when single sign-on cannot renew the session (owner, 14 Dec
+ * 2026: docs/decisions/2026-12-14-portal-sign-in-by-itself.md). Saved in the secret store of this PC, or read from two
+ * environment variables of it. */
+export interface PortalAccount {
+  /** This Wizard has a store to save one in. */
+  can_save: boolean;
+  /** That store is Windows' protected store (DPAPI); false on a developer's machine, where it is a private file. */
+  protected?: boolean;
+  /** An account is set and no portal has refused it. */
+  on: boolean;
+  username: string | null;
+  source: 'settings' | 'environment' | null;
+  /** A portal refused the account: Wizard does not type it again until it is saved anew. */
+  paused: {at?: string; why?: string} | null;
+  /** The two environment variables Wizard reads when nothing is saved here. */
+  environment: string[];
 }
 
 /** A portal's map: Gemini's exploration of it, kept on this PC and published to the knowledge base when it can. */
@@ -681,9 +705,10 @@ export interface PortalCheck {
     title?: string; host?: string; error?: string}[];
 }
 
-/** Whether the person is still signed in to each portal (each application of one that has several), as Wizard's
- * check in code found it (owner, 13 Nov 2026: docs/decisions/2026-11-13-portal-sign-in-check.md). Each question checks
- * the portals it may read; GET /api/v1/portals says how all of them stand. */
+/** How the sign-in to each portal stands (each application of one that has several), as Wizard last found it, in code
+ * (owner, 14 Dec 2026: docs/decisions/2026-12-14-portal-sign-in-by-itself.md). No portal is checked before a
+ * question: a read that needed one and could not renew its sign-in marks it `needs_sign_in`, and only that asks the
+ * person. GET /api/v1/portals says how all of them stand. */
 export interface PortalSignInState {
   portals: {
     /** The application: "gscm", or "bdp-superset" for one part of the Big Data Portal. */
@@ -699,14 +724,53 @@ export interface PortalSignInState {
     checking?: boolean;
     checked_at?: string;
     error?: string;
+    /** A read needed this portal and Wizard could not sign in by itself: the person is asked. */
+    needs_sign_in?: boolean;
+    /** Why Wizard could not renew it. */
+    why?: string;
   }[];
-  /** A check is queued or running (after a question, or after the sign-in window closed). */
+  /** The portals (system ids) a read needed and could not get into. */
+  needed?: string[];
+  /** A check is queued or running (after the sign-in window closed, or from Settings). */
   checking: boolean;
   /** The person's sign-in window is open. */
   signing_in: boolean;
   checked_at: string | null;
   /** Why the person signs in again now and then, in Wizard's words. */
   why: string;
+}
+
+/** What a run's reads came to, worked out by Wizard from the tools' results (owner, 14 Dec 2026). */
+export interface RunOutcome {
+  state: 'completed' | 'partial' | 'blocked';
+  /** "Completed", "Partly completed", "Blocked". */
+  said: string;
+  /** One line per source that did not return its data, and why the run was cut short if it was. */
+  why: string[];
+  sources: {system: string; name: string; reads: number; returned_data: number; last: string; kind?: string; tried?: string}[];
+  no_rows_from?: string[];
+}
+
+/** One platform's mapping health (Settings → Mapping health, developer mode). */
+export interface PlatformHealth {
+  platform: string;
+  name: string;
+  kind: 'portal' | 'database' | 'knowledge';
+  accessibility?: Record<string, unknown>;
+  coverage: Record<string, unknown>;
+  last_verification?: string | null;
+  completeness?: Record<string, number | null>;
+  execution?: {reads: number; returned_rows: number; did_not: number; success_rate: number | null; last_good_read: string | null;
+    open_failures: {target: string; at?: string; outcome?: string; kind?: string; code?: string; times_failed: number; tried: (string | null)[]}[];
+    open_failures_total: number};
+  scripts?: Record<string, number>;
+  outstanding?: {links_to_missing_notes: string[]; links_to_missing_notes_total: number};
+  map_updated?: string | null;
+}
+
+export interface MappingHealthView {
+  platforms: PlatformHealth[];
+  states: Record<string, string>;
 }
 
 export interface RunView {
@@ -761,8 +825,10 @@ export interface RunView {
   /** Presentations made in this answer, in order (a change adds a newer version). */
   decks: Deck[];
   output: Output;
-  /** The portals' sign-in check that ran beside this answer: the stage shows a portal that ended it with Sign in. */
+  /** How the portals stood when a read of this answer could not sign in: the stage shows that portal with Sign in. */
   signIn: PortalSignInState | null;
+  /** Whether what was asked was read: completed, partly completed or blocked, and why (null: an older run). */
+  outcome: RunOutcome | null;
   createdAt: string;
   /** Server time the agent started (run_started), the zero point for each step's start time. */
   startedAt: string | null;

@@ -3,7 +3,88 @@
 The single running record the plan asks for: what is implemented, actual test output, operating mode and open
 decisions. Update it with every change that alters behaviour.
 
-## 2026-12-14 (latest) — The model beside the question box; Eco; a usage guard
+## 2026-12-14 (latest) — Portals stay signed in and Wizard signs in by itself; mappings have a maturity; a read says what it came to
+
+Two owner requests in one change.
+
+**The sign-in.** "wizard keeps asking to re-sign in"; "so it signs in itself, and only if it fails it gets notified";
+"I want to sign in only on portals that the current operation found useful to explore and cant because it got a 'not
+signed in' error" ([decision](decisions/2026-12-14-portal-sign-in-by-itself.md)).
+
+- **Why it kept asking** (`portal_browser.py`): the background browser closed after ten idle minutes and nothing
+  touched a portal between two questions; a single look at a page half-way through a single sign-on redirect was
+  called signed out; and every question checked every portal and turned yellow for any of them.
+- **Kept alive**: while a portal was read within *Keep portals signed in* hours (new setting
+  `WIZARD_PORTAL_KEEP_SIGNED_IN_H`, Settings → Portals, default 8, 0 to 16) the browser stays open and sends a GET of
+  the portal's start page every four minutes, following no redirect.
+- **Renewed in code**: a sign-in page gets up to ten seconds for single sign-on to redirect back; a read that meets a
+  sign-in opens the start page, lets single sign-on renew, and **runs its steps once more** (`recovered`); a read that
+  already ran for over a minute ends with `session_renewed` instead of running twice.
+- **An account Wizard signs in with** (opt-in): Settings → Portals → *Let Wizard sign in by itself* saves the user
+  name and password in the secret store (`sign-in-account.bin`, DPAPI), or the PC's `WIZARD_PORTAL_SIGN_IN_USER` /
+  `WIZARD_PORTAL_SIGN_IN_PASSWORD`. Wizard's code types it once into the portal's HTTPS sign-in page on an allowed
+  host; a refused account is paused until saved again. `PUT` / `DELETE /api/v1/portals/account`; no endpoint returns
+  the password; it is refused in a provisioning file.
+- **Asked only when a read needed it**: the check before each answer is removed. `portal_sign_in` is emitted when a
+  tool ends in `sign_in_required`, for that portal; the bar, the stage and WizardBar name only those portals and why;
+  `POST /api/v1/portals/sign-in` takes `{"portals": [...]}`. Settings → Portals lists the last sign-in events.
+- **AGENTS.md** changed: "Wizard stores no password" now holds unless the person saved one themselves; Gemini still
+  never types credentials.
+
+**Mapping, retrieval and learning.** The owner handed over a reviewer's thirteen requirements for ASAP, GSCM, the AI
+Team Database and the knowledge base ([decision](decisions/2026-12-14-mapping-maturity-and-recovery.md)).
+
+- **Audit of `portal_tools.py`**: `last_ok` moved on every run that did not raise. It now moves only when the run
+  returned its rows. `portal_run` returns `retrieval` (completed, partial, empty, no_data, failed, blocked), apart
+  from the tool call's success; `wizard_query_postgresql` says the same.
+- **Maturity** (`mapping_health.py`): discovered, identified, inspected, executable, verified, stale, blocked,
+  derived from the map entry and a per-PC ledger (`data/mapping-health.json`), never written by the model.
+- **Verified is kept** (`portal_map.py`): saves merge by name; a verified report's status, proven request and entry
+  survive a later save, a removal and a failed read.
+- **Failure kinds** (`failures.py`) on every tool error, with whether the same call may be sent again and what to do.
+- **Bounded recovery** (`run_outcome.py`, `runs.py`): a call that failed for a reason the same call cannot change is
+  refused when sent again (`failed_before`) with the approaches tried.
+- **Saved scripts**: versions by digest; candidate, in sync, ahead, stale, conflict, shared only; promoted to the
+  shared map only after a run returned rows; `portal_script_sync`. Reads that worked are kept as candidates.
+- **Discovery**: `portal_discover` (Nexacro menu, MicroStrategy listing) only adds and completes; mapping continues
+  from the map's frontier (`EXPLORE_REQUEST`).
+- **Reconciliation**: `wizard_reconcile_database` (`pg_reconcile.py`, `PostgresQuery.catalog`).
+- **Health**: `wizard_mapping_health`, `GET /api/v1/mapping/health`, Settings → Mapping health (developer mode).
+- **Outcome**: a finished run and its report carry `outcome` (completed, partial, blocked); the run card shows it.
+- Four tools more: `wizard_mapping_health`, `wizard_reconcile_database`, `portal_discover`, `portal_script_sync`.
+  Contracts re-exported (`contracts/tool-catalog.json`, `contracts/openapi.json`).
+
+### Verification (this change, in the build container)
+
+```text
+lock             PASS   uv lock --check
+spec             PASS   verify_spec: fixtures, contracts, goldens, transcripts, knowledge and links are consistent
+secrets          PASS   Secret scan clean
+contracts        PASS   Published contracts match the code (re-exported: 4 tools, 3 endpoints more)
+lint             PASS   ruff: All checks passed
+types            PASS   mypy: no issues found in 101 source files
+python-tests     PASS   1046 passed, 4 skipped, 76 deselected
+gemini-cli       BLOCKED  Gemini CLI not installed in this container (CI runs it)
+claude-code      PASS   2 passed
+postgres         BLOCKED  no PostgreSQL test server here (CI runs it)
+portal-browser   PASS   46 passed (real Chromium against simulated portals and a simulated identity provider)
+evals-schema     PASS   1 passed
+web-types        PASS   tsc --noEmit
+web-unit         PASS   270 passed (40 files)
+web-dist         PASS   committed web app matches its source (after npm run build)
+web-build        PASS   vite build
+e2e              PASS   32 passed (Playwright's Chromium, CI=1; this container has no Edge, so the default channel fails to start)
+live-parity      BLOCKED  live ASAP parity not configured (WIZARD_PARITY_* unset)
+```
+
+**Not verified, and why.** Nothing here ran against the real portals, their single sign-on, their idle timeouts,
+the real database's catalog or DPAPI: this container has none of them. The sign-in was tested in a real Chromium
+against simulated portals with a simulated identity provider; the menu helpers and the catalog query with stand-ins.
+The desktop bar's wording changed in three C# strings and comments; it is built by the `desktop` workflow, not here.
+The first run on the work PC should confirm: the keep-alive holds each portal's session, single sign-on returns
+within ten seconds, the saved account signs in where no code is asked, and `portal_discover` reads both menus.
+
+## 2026-12-14 — The model beside the question box; Eco; a usage guard
 
 The owner: "I dont have a model picker next to the chat box. I want to choose my model ... the 'gemini is deciding
 what to pick' message and stuff is hardcoded to gemini ... there should be a sort of a safeguard against using a lot

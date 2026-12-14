@@ -2828,6 +2828,44 @@
       }
     },
     {
+      "name": "wizard_mapping_health",
+      "description": "How well Wizard knows each platform, from what it recorded itself: per portal (ASAP, GSCM, the Big Data Portal), the database and the knowledge base, the coverage (how many reports or datasets are discovered, identified, inspected, executable, verified, stale or blocked), the last verification, whether it can be reached, how often reads returned rows, how complete the mappings are and which failures are still open with the approaches already tried. Use it to say how far a source can be trusted, and in a task to choose what to map next.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "platform": {
+            "description": "One platform: a portal (asap, gscm, bdp), postgresql (the database) or knowledge (the knowledge base). Omit for all of them (pattern ^[a-z][a-z0-9]{1,15}$)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "wizard_reconcile_database",
+      "description": "Compare the company database's own catalog (its tables, views and columns, in the schemas Wizard may query) with the dataset notes that document it: relations no note documents, notes whose columns the database no longer has, columns the notes leave out, and notes for relations that are gone or not readable. Structure only, no rows. Use it before trusting a dataset note for a query that failed on a column, and in a task that writes or corrects dataset notes.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "database": {
+            "description": "Another database on the same server; default the configured one (pattern ^[A-Za-z_][A-Za-z0-9_$-]{0,62}$)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "wizard_kb_note_source",
       "description": "The file of knowledge notes as it is in the knowledge base (front matter and body) with its path, to change it with wizard_kb_save_notes.",
       "inputSchema": {
@@ -3434,7 +3472,7 @@
     },
     {
       "name": "portal_save_script",
-      "description": "Keep steps that worked as a named script for this person's portal, with parameters, so a later question runs it with portal_run(script=...) instead of exploring again. Saves on this PC only; it changes nothing in the portal.",
+      "description": "Keep steps that worked as a named script for this person's portal, with parameters, so a later question runs it with portal_run(script=...) instead of exploring again (give the steps, or the id of a candidate portal_guide lists). It is saved on this PC as a new version and is a candidate until a run of it returns rows: Wizard then promotes that version to the portal's shared map. It changes nothing in the portal.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3451,6 +3489,7 @@
             "type": "string"
           },
           "steps": {
+            "description": "The steps, with the filter values as {{name}} / P.name parameters. Omit when saving a candidate as it is.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -3560,6 +3599,10 @@
             "minItems": 1,
             "type": "array"
           },
+          "candidate": {
+            "description": "A candidate id from portal_guide (a read of yours that returned rows), to save its steps instead of giving them again (pattern ^c-[0-9a-f]{8}$)",
+            "type": "string"
+          },
           "params": {
             "description": "Parameters with an example value each.",
             "items": {
@@ -3587,8 +3630,63 @@
         "required": [
           "system",
           "name",
-          "description",
-          "steps"
+          "description"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "portal_script_sync",
+      "description": "How a portal's saved scripts stand on this PC against the shared map: each with its version and whether it is the same in both, a candidate only on this PC, ahead of the shared version, older than it, or in conflict (changed in both), plus the scripts that reports name and nobody saved. In a mapping run or a task, name and keep choose between two versions in conflict. It changes nothing in the portal.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "system": {
+            "description": "The portal: asap, gscm or bdp (pattern ^[a-z][a-z0-9]{1,15}$)",
+            "type": "string"
+          },
+          "name": {
+            "description": "With keep: the script whose two versions (this PC's and the shared map's) differ (pattern ^[a-z0-9][a-z0-9-]{1,59}$)",
+            "type": "string"
+          },
+          "keep": {
+            "description": "Only in a mapping run or a task, for a script in conflict: this_pc promotes this PC's version to the shared map (it must have returned rows in a run first); shared takes the shared version on this PC.",
+            "enum": [
+              "this_pc",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "system"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "portal_discover",
+      "description": "List every report of a portal from its own menu, without clicking through it (GSCM: the Nexacro menu dataset; ASAP: MicroStrategy's menu requests), and add the ones the map does not hold yet as discovered. What the map already holds is never changed or removed. Use it when a map lists no reports yet, or to find reports added to the portal since. Same read-only rules as portal_run.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "system": {
+            "description": "The portal: asap or gscm (pattern ^[a-z][a-z0-9]{1,15}$)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "system"
         ],
         "type": "object"
       },

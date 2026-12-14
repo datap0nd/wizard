@@ -17,6 +17,7 @@ from .compare_tools import COMPARE_TOOLS
 from .core_tools import CORE_TOOLS
 from .dashboard_tools import DASHBOARD_TOOLS
 from .deck_tools import DECK_TOOLS
+from .health_tools import HEALTH_TOOLS
 from .kb_tools import KB_TOOLS
 from .nerp_tools import NERP_TOOLS
 from .portal_tools import PORTAL_TOOLS
@@ -79,6 +80,7 @@ def build_registry(services: Services) -> ToolRegistry:
     specs.extend(CORE_TOOLS)
     specs.extend(DECK_TOOLS)
     specs.extend(COMPARE_TOOLS)
+    specs.extend(HEALTH_TOOLS)
     specs.extend(KB_TOOLS)
     specs.extend(QUIZ_TOOLS)
     specs.extend(TASK_FILE_TOOLS)

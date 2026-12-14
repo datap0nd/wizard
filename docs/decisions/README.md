@@ -55,3 +55,5 @@ Evidence**. A decision that changes repository rules also updates [AGENTS.md](..
 - [2026-12-11 Sign in with ChatGPT and with Claude; each person chooses their model](2026-12-11-chatgpt-and-claude-sign-ins.md)
 - [2026-12-11 Claude answers through the person's own Claude Code; ChatGPT lists the account's own models](2026-12-11-claude-code-and-account-models.md)
 - [2026-12-14 The model beside the question box; Eco; a usage guard for ChatGPT and Claude](2026-12-14-model-picker-eco-and-usage-guard.md)
+- [2026-12-14 Mappings have a maturity proven by evidence; a read says what it came to; failures have kinds](2026-12-14-mapping-maturity-and-recovery.md)
+- [2026-12-14 Wizard keeps the portals signed in and signs in by itself; it asks only for a portal a read needed](2026-12-14-portal-sign-in-by-itself.md)

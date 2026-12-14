@@ -179,9 +179,9 @@ namespace WizardBar
                 ok ? ToolTipIcon.Info : ToolTipIcon.Warning);
         }
 
-        /// <summary>Wizard's check before an answer found portals that ended the person's sign-in (or, with none, that they
-        /// are all signed in again): the button turns yellow until they sign in, and a note says so once if the panel is
-        /// not in front.</summary>
+        /// <summary>A read needed portals that had ended the person's sign-in and Wizard could not renew it by itself
+        /// (or, with none, they are signed in again): the button turns yellow until they sign in, and a note says so
+        /// once if the panel is not in front. A portal no read needed is never named here.</summary>
         private void SignInChanged(List<string> portals)
         {
             var words = Join(portals);
@@ -193,7 +193,7 @@ namespace WizardBar
             if (!appeared || panel.IsInFront) return;
             balloonForUpdate = false;
             tray.ShowBalloonTip(10000, "Sign in again to " + words,
-                "Portals end your sign-in after a while, so you sign in again every now and then. Open Wizard and press Sign in.",
+                "A read needed it and Wizard could not sign in by itself. Open Wizard and press Sign in.",
                 ToolTipIcon.Warning);
         }
 

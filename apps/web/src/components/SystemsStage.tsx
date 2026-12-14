@@ -148,7 +148,7 @@ function useStanding(run: RunView): (m: SystemInfo) => PortalStanding | null {
   return m => (m.kind === 'portal' ? standing(live, m.id) ?? standing(run.signIn, m.id) : null);
 }
 
-const SIGN_IN_WORDS: Partial<Record<PortalStanding, string>> = {checking: 'checking sign-in…', signed_out: 'signed out',
+const SIGN_IN_WORDS: Partial<Record<PortalStanding, string>> = {checking: 'checking sign-in…', signed_out: 'needs your sign-in',
   unreachable: "can't be reached", signed_in: 'signed in'};
 
 function statLine(m: SystemInfo & {stats: ModuleStats}, off = false, sign: PortalStanding | null = null): string {
@@ -175,13 +175,13 @@ function Detail({item, className, onlyNew = false}: {item: TimelineItem; classNa
 }
 
 /** Sign in, where the stage would say "ready": opens Wizard's browser window for the person to sign in again. */
-function SignInPill({name, className}: {name: string; className?: string}) {
+function SignInPill({name, portal, className}: {name: string; portal: string; className?: string}) {
   const signingIn = !!useSignIn()?.signing_in;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
-    <button type="button" disabled={busy || signingIn} title={error ?? `Your sign-in to ${name} has ended: sign in again`}
-      onClick={async () => { setBusy(true); setError(await openSignIn()); setBusy(false); }}
+    <button type="button" disabled={busy || signingIn} title={error ?? `Wizard needed ${name} and could not sign in by itself: sign in`}
+      onClick={async () => { setBusy(true); setError(await openSignIn([portal])); setBusy(false); }}
       className={cn('inline-flex items-center gap-1 rounded-full border border-amber-500 bg-amber-300 px-2 py-px text-[11px] font-semibold leading-[16px] text-amber-950 shadow-sm hover:bg-amber-200 disabled:opacity-70', className)}
       data-testid="stage-sign-in">
       {busy ? <Loader2 className="size-3 animate-spin" /> : <LogIn className="size-3" />}{signingIn ? 'Signing in…' : error ? 'Try again' : 'Sign in'}
@@ -200,10 +200,10 @@ function Calls({run, module, onEvidence, onClose}: {run: RunView; module: System
         <button type="button" onClick={onClose} aria-label="Close" className="ml-auto rounded p-1 text-ink-3 hover:bg-surface"><X className="size-3.5" /></button>
       </div>
       {!module.stats.calls.length && <p className="text-[12.5px] text-ink-3">{switchedOff(run, module) ? 'Switched off for this answer: pick it in Systems, next to the question box, to use it.'
-        : sign === 'signed_out' ? `Your sign-in to ${module.name} has ended, so Wizard cannot read it. Portals end the sign-in after a while: sign in again every now and then.`
+        : sign === 'signed_out' ? `Wizard needed ${module.name} and could not sign in to it by itself. Sign in, then ask again.`
         : sign === 'unreachable' ? `Wizard could not load ${module.name} from this PC (off the company network or VPN, or the portal is down). Signing in does not fix this.`
         : 'Not used for this answer.'}</p>}
-      {sign === 'signed_out' && <SignInPill name={module.name} className="mt-2" />}
+      {sign === 'signed_out' && <SignInPill name={module.name} portal={module.id} className="mt-2" />}
       <ol className="space-y-2">
         {module.stats.calls.map(call => (
           <li key={call.key} className="text-[12.5px]">
@@ -375,7 +375,7 @@ function Stage({run, model, onEvidence, finale}: {run: RunView; model: StageMode
               <span className="max-w-full truncate text-[12.5px] font-medium leading-tight text-ink">{m.name}</span>
               {!signIn && <span className={cn('max-w-full truncate text-[11px] leading-tight text-ink-3', sign === 'unreachable' && 'text-warn')}>{statLine(m, off, sign)}</span>}
             </button>
-            {signIn && <SignInPill name={m.name} className="-mt-1" />}
+            {signIn && <SignInPill name={m.name} portal={m.id} className="-mt-1" />}
             </div>
           );
         })}

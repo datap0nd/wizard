@@ -108,16 +108,26 @@ around a precomputed result is withdrawn. Its credential, entitlement, DLP and h
   all of these, inside the tool: only the portals' hosts, their company domain, configured hosts and the person's
   sign-in hosts are reachable; requests named for a write (save, delete, submit, upload, logout...) and PUT/PATCH/DELETE
   (except MicroStrategy prompt answers) are aborted; SQL Lab runs one SELECT; Metronome's forbidden controls are never
-  clicked; confirmations are answered No; downloads are off; secrets are redacted from what Gemini sees; a sign-in page
-  stops the read and Gemini never types credentials, and Wizard stores no password (only its own browser's session-only
-  sign-in cookies, which Chrome drops on closing, kept through the secret store); evidence is `LIVE` /
-  `BROWSER_SESSION`, never verified. Gemini may also send a portal's data requests straight from that browser (the
+  clicked; confirmations are answered No; downloads are off; secrets are redacted from what Gemini sees; Gemini never
+  types credentials and never fills a sign-in form. Wizard renews an ended sign-in in code (owner decision,
+  [docs/decisions/2026-12-14-portal-sign-in-by-itself.md](docs/decisions/2026-12-14-portal-sign-in-by-itself.md)):
+  single sign-on first, then the account the person saved themselves on their own PC (the secret store, or their
+  `WIZARD_PORTAL_SIGN_IN_USER` / `WIZARD_PORTAL_SIGN_IN_PASSWORD` environment variables), typed once into the portal's
+  own HTTPS sign-in page on an allowed host and paused after a refusal. Keep all of that: the password is never
+  returned by an endpoint, logged, shown to the model, written to evidence, a map, a case or a diagnostic, or carried
+  by a provisioning file; without a saved account Wizard stores no password (only its own browser's session-only
+  sign-in cookies, kept through the secret store). A sign-in Wizard cannot renew stops the read, and the person is
+  asked only for a portal a read needed, never by a check before a question. Evidence is `LIVE` / `BROWSER_SESSION`,
+  never verified. Gemini may also send a portal's data requests straight from that browser (the
   `request` step: same session, same rules), and keeps a map of each portal it explored (owner decision,
   [docs/decisions/2026-10-30-portal-maps.md](docs/decisions/2026-10-30-portal-maps.md)): **Map** in Settings → Portals
   explores a portal in rounds, `portal_map` / `portal_map_save` read and add to the map on this PC,
   `portal_map_route` says what mapped reports are for (use_for, not_for, definitions) and can change nothing else in an
   entry, `portal_prove_request` sends a report's request twice under the same rules and is the only thing that marks it
-  verified ([decision](docs/decisions/2026-11-04-proven-maps.md)), and Wizard publishes
+  verified ([decision](docs/decisions/2026-11-04-proven-maps.md)); a report's maturity (discovered to verified, stale,
+  blocked) is derived from that evidence and never written, a save or a failed read never lowers a verified report, a
+  saved script reaches the shared map only after a run of it returned rows, and `last_ok` moves only on a read that
+  returned its rows ([decision](docs/decisions/2026-12-14-mapping-maturity-and-recovery.md)); and Wizard publishes
   it to the knowledge-base repository with the write token the person entered on their own PC. Maps hold metadata only
   (no rows, secrets removed), and a company provisioning file never carries the write token. Tasks (owner decision,
   [docs/decisions/2026-10-31-tasks.md](docs/decisions/2026-10-31-tasks.md)) are instructions in the repository's

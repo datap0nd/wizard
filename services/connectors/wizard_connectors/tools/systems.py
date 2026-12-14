@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 PORTAL_TOOLS = frozenset({"portal_run", "portal_guide", "portal_save_script", "portal_map", "portal_map_save",
-                          "portal_map_route", "portal_prove_request"})
+                          "portal_map_route", "portal_prove_request", "portal_discover", "portal_script_sync"})
 KNOWLEDGE_TOOLS = frozenset({"wizard_lookup_definitions", "wizard_browse_knowledge", "wizard_read_knowledge"})
 ATTACHMENT_TOOLS = frozenset({"wizard_read_attachment", "wizard_query_attachment", "wizard_edit_attachment"})
 # The Dashboards system (dashboards.py): the dashboards and their repositories' files on the company GitHub.
@@ -60,7 +60,7 @@ def system_of(name: str, args: dict[str, Any] | None = None) -> str | None:
     if name in PORTAL_TOOLS:
         system = (args or {}).get("system")
         return str(system) if system else None
-    if name == "wizard_query_postgresql":
+    if name in ("wizard_query_postgresql", "wizard_reconcile_database"):
         return "postgresql"
     if name in KNOWLEDGE_TOOLS:
         return "knowledge"

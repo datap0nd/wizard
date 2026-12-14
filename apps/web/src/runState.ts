@@ -1,4 +1,4 @@
-import type {Attachment, Deck, PersonQuestion, PortalSignInState, RunEvent, RunKind, RunRecord, RunView, Schedule, Steer, StorylineQuestion, SystemRequest, TimelineItem} from './types';
+import type {Attachment, Deck, PersonQuestion, PortalSignInState, RunEvent, RunKind, RunOutcome, RunRecord, RunView, Schedule, Steer, StorylineQuestion, SystemRequest, TimelineItem} from './types';
 
 const REASON_WORDS: Record<string, string> = {table: 'Wrong table', filter: 'Wrong filter', period: 'Wrong period', other: 'Not this'};
 
@@ -15,7 +15,7 @@ export function emptyRun(id: string, conversationId: string, question: string, k
     eco: null, turn: null, writtenBy: null, usage: {}, timeline: [],
     streamText: '', answer: null, visuals: [], evidence: [], check: null, checkStatus: 'NOT_CHECKED', checkSummary: null,
     dataMode: null, reportId: null, error: null, warnings: [], lastSeq: 0, attachments: [], schedules: [],
-    systems: null, steers: [], systemRequests: [], questions: [], storylines: [], decks: [], output: 'analysis', signIn: null,
+    systems: null, steers: [], systemRequests: [], questions: [], storylines: [], decks: [], output: 'analysis', signIn: null, outcome: null,
     createdAt: new Date().toISOString(),
     startedAt: null, finishedAt: null, parentRunId: null, diagnostics: []};
 }
@@ -101,6 +101,7 @@ export function applyEvent(run: RunView, event: RunEvent): RunView {
         checkStatus: p.check_status ?? 'NOT_CHECKED', checkSummary: p.check_summary ?? null,
         warnings: Array.from(new Set([...next.warnings, ...(p.warnings ?? [])])), finishedAt: event.ts,
         writtenBy: p.written_by ? String(p.written_by) : next.writtenBy,
+        outcome: p.outcome && typeof p.outcome === 'object' && typeof p.outcome.state === 'string' ? p.outcome as RunOutcome : null,
         // The run's own totals: a run opened again later has no model_usage events to add up.
         usage: p.usage && typeof p.usage === 'object' && Object.keys(p.usage).length ? p.usage : next.usage};
     case 'run_failed':

@@ -1,6 +1,9 @@
 # 2026-11-13 — Wizard checks the portals' sign-in before each answer, and turns yellow until the person signs in
 
-**Owner:** project owner. **Status:** decided (13 November 2026).
+**Owner:** project owner. **Status:** decided (13 November 2026); **superseded in part on 14 December 2026** by
+[Wizard keeps the portals signed in and signs in by itself](2026-12-14-portal-sign-in-by-itself.md): the check before
+each answer is gone, and the yellow bar names only a portal a read needed. The bar, the stage's Sign in, WizardBar's
+yellow button and Check sign-in in Settings remain.
 
 **Context.** The owner: "Wizard needs to explain [that] in order for you to have access to most portals, you need to
 login every now and then. Before any response, it does a check for sign ins in the portals. It flags portals not signed

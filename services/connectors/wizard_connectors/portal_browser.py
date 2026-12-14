@@ -3,7 +3,7 @@ portal scripts run in the background (headless) and the person signs in once in 
 
 One PortalBrowser per person. Playwright's synchronous objects belong to the thread that made them, so each browser has
 one thread that owns Playwright and runs every job in turn; tool calls hand it work and wait. The profile is Wizard's
-own folder under the person's Wizard home, never their everyday Chrome profile, and Wizard stores no password. The profile
+own folder under the person's Wizard home, never their everyday Chrome profile. The profile
 keeps the sign-in's lasting cookies like any browser does. Chrome drops session-only cookies when it closes, and most
 portal and sign-in sessions are session-only, so the sign-in ended with its window (owner, 28 October 2026). Wizard
 keeps those cookies of its own browser, protected by the secret store (DPAPI on Windows), and puts them back whenever the
@@ -14,17 +14,28 @@ click_refusal, downloads and service workers are off, and the data requests the 
 them again itself. While the person signs in (headed) nothing is filtered: the hosts their sign-in goes through are
 remembered so a later background session can renew it, and Gemini's steps wait until the window is closed. Wizard
 opens no access request (owner, 13 November 2026, docs/decisions/2026-11-13-bdp-access-self-service.md): Gemini names
-the tables the person needs and the person requests access themselves."""
+the tables the person needs and the person requests access themselves.
+
+Staying signed in (owner, 14 December 2026, docs/decisions/2026-12-14-portal-sign-in-by-itself.md): Wizard asked for a
+sign-in far too often, and for portals the question never read. Now it keeps a session alive while the portal is in use
+(a GET of its start page every few minutes), gives single sign-on time to renew a session that ended (opening the
+portal's start page and waiting for the redirects to come back) and reads again, and, only where the person chose it
+in Settings → Portals, types their saved account into the sign-in form once. The account is kept in the secret store
+(or read from two environment variables of the PC), typed by this code alone, never shown to Gemini, never logged, and
+never typed a second time after the portal refused it. The person is asked to sign in only for a portal a read needed
+and could not renew."""
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
+import os
 import queue
 import re
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
@@ -68,14 +79,21 @@ UNREACHABLE = DROPPED | {"ERR_CONNECTION_REFUSED", "ERR_CONNECTION_FAILED", "ERR
 RETRY_AFTER_MS = 2000
 # The browser itself is gone (the person closed Wizard's Chrome, it crashed): the next call starts it again.
 GONE = ("has been closed", "Target closed", "browser has disconnected", "Browser closed", "Connection closed")
-# The sign-in check before a question (owner, 13 Nov 2026, docs/decisions/2026-11-13-portal-sign-in-check.md): a portal
-# found signed in (or read) this recently is not opened again for the next question; one found signed out stays signed
-# out until the person signs in again; one that could not be reached is tried again after this long too.
-SIGN_IN_FRESH_S = 180
-# Why the person signs in again now and then, in the words the page, Gemini and the docs use.
-SIGN_IN_AGAIN = ("Most portals end your sign-in after a while (each portal sets its own time), so you sign in again in "
-                 "Wizard's browser every now and then. Wizard reads a portal only while you are signed in to it there, "
-                 "and it never stores your password.")
+# Staying signed in (owner, 14 Dec 2026, docs/decisions/2026-12-14-portal-sign-in-by-itself.md).
+SETTLE_S = 10          # how long single sign-on may take to bring a page back from the identity provider by itself
+KEEP_ALIVE_S = 240     # how often a signed-in portal in use is touched, so it does not end the sign-in for inactivity
+AUTO_SIGN_IN_S = 25    # how long the portal may take to let the saved account in
+RENEW_BY_S = 60        # a read that ran longer than this before its sign-in ended is not run a second time in the call
+HISTORY = 20           # sign-in events kept for Settings → Portals (what ended, what Wizard did about it)
+# The account Wizard signs in with by itself, when the person set it on the PC instead of saving it in Settings. Read
+# from the process environment only: never from a settings file, a company file or the PC's .env.
+ENV_ACCOUNT = ("WIZARD_PORTAL_SIGN_IN_USER", "WIZARD_PORTAL_SIGN_IN_PASSWORD")
+USER_FIELDS = "input[type=email]:visible, input[type=text]:visible, input[type=tel]:visible, input:not([type]):visible"
+MASKED_FIELD = "input[type=password]:visible"
+# Why the person still signs in now and then, in the words the page, Gemini and the docs use.
+SIGN_IN_AGAIN = ("Wizard keeps your portal sign-in going while you use a portal and renews it by itself where the "
+                 "portal's single sign-on allows. It asks you to sign in only when a read needed a portal and could "
+                 "not get in: after a long break, or where the portal wants a code or an approval only you can give.")
 
 
 class SecretStore(Protocol):
@@ -116,8 +134,9 @@ class CallLog:
 
 class PortalBrowser:
     def __init__(self, settings: PortalSettings, root: Path, launcher: Callable[..., Any] | None = None,
-                 secrets: SecretStore | None = None):
+                 secrets: SecretStore | None = None, environ: Mapping[str, str] | None = None):
         self.settings = settings
+        self._environ = os.environ if environ is None else environ
         self.root = root
         self.profile = root / settings.channel
         self.state_file = root / "sign-in.json"
@@ -146,6 +165,15 @@ class PortalBrowser:
         self._signed: dict[str, dict[str, Any]] = {}
         self._pending: dict[str, int] = {}  # page id -> sign-in checks of it queued or running
         self._pending_lock = threading.Lock()
+        # Staying signed in: the account the person saved (account_file, protected), when each portal was last read
+        # (keep-alive touches only those), and the page the read-only guard lets a sign-in's own requests through for.
+        self.account_file = root / "sign-in-account.bin"
+        self._used: dict[str, float] = {}
+        self._kept_alive = time.monotonic()
+        self._renewing = False
+        self._refused = ""  # why the saved account did not get in during the renewal in hand
+        self._window_portals: list[str] | None = None  # the portals the open sign-in window is for (None: all)
+        self._history: list[dict[str, str]] = [h for h in self._state().get("history", []) if isinstance(h, dict)][-HISTORY:]
     # State without secrets: the hosts sign-in went through and when it last happened --------------------------------
     def _state(self) -> dict[str, Any]:
         try:
@@ -207,8 +235,18 @@ class PortalBrowser:
             return
         try:
             context.add_cookies(self._session)
-        except Exception as error:  # noqa: BLE001 - the portals then ask for a sign-in, which the person gives again
-            log.warning("portal browser: the kept sign-in could not be restored: %s", _first_line(error))
+            return
+        except Exception as error:  # noqa: BLE001 - one cookie Chrome refuses must not cost the others
+            log.warning("portal browser: the kept sign-in could not be restored at once (%s); one cookie at a time",
+                        _first_line(error))
+        refused = 0
+        for cookie in self._session:
+            try:
+                context.add_cookies([cookie])
+            except Exception:  # noqa: BLE001 - that one is lost; the portal it belongs to asks for a sign-in if it mattered
+                refused += 1
+        if refused:
+            log.warning("portal browser: %d of %d kept sign-in cookies were refused by the browser", refused, len(self._session))
 
     # The browser thread ----------------------------------------------------------------------------------------------
     def run(self, job: Callable[[], Any], timeout: float = CALL_LIMIT_S) -> Any:
@@ -271,8 +309,35 @@ class PortalBrowser:
             self._note_session()
             if time.monotonic() - self._headed_since > SIGN_IN_LIMIT_S:
                 self._finish_window()
+        elif self._in_use():
+            self._keep_alive()  # the browser stays up while a portal is in use, or nothing could keep its session
         elif time.monotonic() - self._last_used > IDLE_CLOSE_S:
             self._close()
+
+    def _in_use(self) -> list[tuple[Portal, str, str]]:
+        """The signed-in applications of the portals a read used within the hours the person chose (Settings → Portals:
+        Keep portals signed in), as (portal, page id, start address). Empty when that is switched off."""
+        window = self.settings.keep_signed_in_h * 3600
+        now = time.monotonic()
+        return [(portal, page_id, url) for portal in self.settings.portals
+                if window and now - self._used.get(portal.id, -1e12) < window
+                for page_id, _, url in portal.pages if (self._signed.get(page_id) or {}).get("state") == "signed_in"]
+
+    def _keep_alive(self) -> None:
+        """Touch each portal in use with a GET of its start page, so the portal does not end the sign-in for
+        inactivity between two questions. It reads only, follows no redirect (nothing outside the portal's own host is
+        contacted) and judges nothing: a session that ended all the same is renewed by the next read."""
+        now = time.monotonic()
+        if now - self._kept_alive < KEEP_ALIVE_S or self._context is None:
+            return
+        self._kept_alive = now
+        for portal, _, url in self._in_use():
+            try:
+                reply = self._context.request.get(url, timeout=15_000, max_redirects=0)
+                reply.dispose()
+            except Exception as error:  # noqa: BLE001 - off the VPN for a moment, or the browser going: the read finds out
+                log.info("portal browser: keeping %s signed in: %s", portal.id, _first_line(error))
+        self._note_session()
 
     def _close(self) -> None:
         if not self._headed:
@@ -353,6 +418,10 @@ class PortalBrowser:
             except Exception:  # noqa: BLE001 - binary body
                 body = None
             reason = portals.write_reason(request.method, url, body)
+            # Renewing a sign-in is not Gemini's step: single sign-on's own redirects and form posts pass, whatever
+            # their address is called. Other hosts stay refused.
+            if reason and self._renewing:
+                reason = None
         if reason:
             if self._log is not None and len(self._log.blocked) < 40:
                 self._log.blocked.append({"method": request.method, "url": portals.redact_url(url)[:300], "why": reason})
@@ -382,7 +451,8 @@ class PortalBrowser:
             self._page = page
 
     def _capture_request(self, request: Any) -> None:
-        if self._log is None or request.resource_type not in DATA_TYPES or len(self._log.requests) >= MAX_CAPTURED:
+        # A sign-in being renewed is not part of the read: its requests (the account's form among them) are not kept.
+        if self._log is None or self._renewing or request.resource_type not in DATA_TYPES or len(self._log.requests) >= MAX_CAPTURED:
             return
         try:
             body = request.post_data
@@ -410,15 +480,19 @@ class PortalBrowser:
                 self._sign_in_hosts.add(host.lower())
 
     # Sign-in -----------------------------------------------------------------------------------------------------------
-    def begin_sign_in(self) -> dict[str, Any]:
+    def begin_sign_in(self, portal_ids: Collection[str] | None = None) -> dict[str, Any]:
         """Open a visible window with one tab per portal (per application: the Big Data Portal's information catalog
-        and Superset each get one) for the person to sign in. Wizard waits for them to close it."""
+        and Superset each get one) for the person to sign in. Only these portals when given (the ones a read needed);
+        all of them from Settings. Wizard waits for them to close it."""
+        chosen = [p for p in self.settings.portals if portal_ids is None or p.id in portal_ids] or list(self.settings.portals)
+
         def job() -> dict[str, Any]:
             context = self._launch(headed=True)
             self._headed_since = time.monotonic()
             self._sign_in_hosts = set()
+            self._window_portals = [p.id for p in chosen]
             first = context.pages[0] if context.pages else context.new_page()
-            addresses = [url for portal in self.settings.portals for _, _, url in portal.pages]
+            addresses = [url for portal in chosen for _, _, url in portal.pages]
             for index, url in enumerate(addresses):
                 page = first if index == 0 else context.new_page()
                 with contextlib.suppress(Exception):  # the person sees the page and its error
@@ -448,10 +522,12 @@ class PortalBrowser:
             self._seen = None
         self._close()
         self._headed, self._window = False, None
-        # What Wizard found before the person signed in no longer holds: each portal is checked again at once, so the
-        # page (and the button at the top of the screen) shows whether the sign-in worked.
-        self._signed = {page_id: {**result, "stale": True} for page_id, result in self._signed.items()}
-        self._queue_check()
+        # What Wizard found before the person signed in no longer holds: the portals the window was for are checked
+        # again at once, so the page (and the button at the top of the screen) shows whether the sign-in worked.
+        opened, self._window_portals = self._window_portals, None
+        chosen = [p for p in self.settings.portals if opened is None or p.id in opened]
+        self._note("the person", "closed the sign-in window for " + ", ".join(p.name for p in chosen))
+        self._queue_check(chosen)
 
     def status_now(self) -> dict[str, Any]:
         state = self._state()
@@ -462,7 +538,8 @@ class PortalBrowser:
                              **({"parts": [{"id": part.id, "name": part.label, "host": part.host} for part in p.parts]}
                                 if p.parts else {})}
                             for p in self.settings.portals],
-                "sign_in": self.sign_in_state()}
+                "sign_in": self.sign_in_state(), "account": self.account_state(),
+                "keep_signed_in_h": self.settings.keep_signed_in_h, "history": list(reversed(self._history))}
 
     def status(self) -> dict[str, Any]:
         return self.status_now()
@@ -471,8 +548,9 @@ class PortalBrowser:
     def sign_in_state(self, portal_ids: Collection[str] | None = None) -> dict[str, Any]:
         """Each application of these portals (all of them when None) as Wizard last found it: signed_in, signed_out
         (the portal showed a sign-in page), unreachable (it could not be loaded: off the VPN, the portal down; signing
-        in does not help) or unknown (not checked since Wizard started). `checking`: a check of it is queued or
-        running (what it was found before still shows meanwhile)."""
+        in does not help) or unknown (not read or checked since Wizard started). `needs_sign_in`: a read needed it and
+        Wizard could not renew the sign-in by itself, so the person is asked; a portal that is merely signed out is
+        not. `checking`: a check of it is queued or running (what it was found before still shows meanwhile)."""
         signed = self._signed
         found = []
         for portal in self.settings.portals:
@@ -482,61 +560,50 @@ class PortalBrowser:
                 result = signed.get(page_id) or {}
                 found.append({"id": page_id, "portal": portal.id, "name": name, "state": result.get("state", "unknown"),
                               "signed_in": result.get("state") == "signed_in", "checking": page_id in self._pending,
-                              **{key: result[key] for key in ("checked_at", "title", "host", "error") if result.get(key)}})
+                              "needs_sign_in": result.get("state") == "signed_out" and bool(result.get("needed")),
+                              **{key: result[key] for key in ("checked_at", "title", "host", "error", "why") if result.get(key)}})
         times = [r["checked_at"] for r in found if r.get("checked_at")]
         return {"portals": found, "checking": any(r["checking"] for r in found), "signing_in": self._headed,
+                "needed": list(dict.fromkeys(r["portal"] for r in found if r["needs_sign_in"])),
                 "checked_at": max(times) if times else None, "why": SIGN_IN_AGAIN}
 
-    def sign_in_due(self, portal_ids: Collection[str]) -> list[str]:
-        """The portals among these whose sign-in Wizard does not know well enough to answer a question: never checked,
-        checked more than SIGN_IN_FRESH_S ago, or checked before the person last signed in. One found signed out stays
-        signed out until the person signs in again (Wizard's browser is its own: nothing else signs it in)."""
-        due, now = [], time.monotonic()
-        for portal in self.settings.portals:
-            if portal.id not in portal_ids:
-                continue
-            for page_id, _, _ in portal.pages:
-                result = self._signed.get(page_id)
-                fresh = result is not None and not result.get("stale") and (
-                    result.get("state") == "signed_out" or now - result["at"] < SIGN_IN_FRESH_S)
-                if not fresh:
-                    due.append(portal.id)
-                    break
-        return due
-
-    def check_for_question(self, portal_ids: Collection[str]) -> dict[str, Any]:
-        """Before a question: check the portals among these that are due (sign_in_due), then say how each stands. While
-        the person's sign-in window is open nothing is opened: they are signing in."""
-        due = self.sign_in_due(portal_ids)
-        if due and not self._headed:
-            try:
-                self.check(due)
-            except PortalError as error:  # the sign-in window opened meanwhile, or the browser could not start
-                log.info("portal browser: sign-in check before a question: %s", error.message)
-        return self.sign_in_state(portal_ids)
-
     def _record(self, results: list[dict[str, Any]]) -> None:
+        """Keep how each application stands. `needed` (a read could not get in) is set by a read alone and stays while
+        the application is not found signed in: a check that still meets the sign-in page does not withdraw the ask."""
         stamp, at = time.strftime("%Y-%m-%dT%H:%M:%S"), time.monotonic()
         kept = dict(self._signed)
         for result in results:
-            kept[result["id"]] = {**{key: result[key] for key in ("state", "title", "host", "error") if result.get(key)},
+            before = kept.get(result["id"]) or {}
+            carried = {key: before[key] for key in ("needed", "why") if before.get(key) and result.get("state") != "signed_in"}
+            kept[result["id"]] = {**carried,
+                                  **{key: result[key] for key in ("state", "title", "host", "error", "needed", "why")
+                                     if result.get(key)},
                                   "at": at, "checked_at": stamp}
         self._signed = kept
 
-    def _read_was(self, portal: Portal, page: Any, signed_in: bool) -> None:
-        """Gemini's own read of a portal says how its sign-in stands too: a sign-in page marks it signed out, a read
-        that ended on the portal marks it signed in (so the next question does not open it again to check)."""
+    def _read_was(self, portal: Portal, page: Any, signed_in: bool, why: str = "") -> None:
+        """Gemini's own read of a portal says how its sign-in stands too: a read that ended on the portal marks it
+        signed in; one that met a sign-in page Wizard could not get past marks it signed out and needed, which is the
+        only thing that asks the person to sign in."""
         host = (urlsplit(getattr(page, "url", "") or "").hostname or "").lower()
         pages = [page_id for page_id, _, url in portal.pages if (urlsplit(url).hostname or "").lower() == host]
         if not pages and signed_in:
             return  # a read that ended elsewhere (an identity provider's page) says nothing of the portal's sign-in
-        self._record([{"id": page_id, "state": "signed_in" if signed_in else "signed_out", "host": host}
+        self._record([{"id": page_id, "state": "signed_in" if signed_in else "signed_out", "host": host,
+                       **({} if signed_in else {"needed": True, "why": why})}
                       for page_id in pages or [page_id for page_id, _, _ in portal.pages]])
 
-    def _queue_check(self) -> None:
-        """A check of every portal, on the browser thread after what is queued, without waiting for it."""
-        self._count_checks(self.settings.portals, 1)
-        self._jobs.put((lambda: self._check_job(self.settings.portals), Future()))
+    def _note(self, portal: str, what: str) -> None:
+        """One line of the sign-in history Settings → Portals shows: what ended and what Wizard did about it."""
+        self._history = [*self._history, {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "portal": portal, "what": what[:300]}][-HISTORY:]
+        with contextlib.suppress(OSError):
+            self._save_state(history=self._history)
+
+    def _queue_check(self, chosen: Collection[Portal] | None = None) -> None:
+        """A check of these portals (all when None), on the browser thread after what is queued, without waiting."""
+        chosen = list(self.settings.portals if chosen is None else chosen)
+        self._count_checks(chosen, 1)
+        self._jobs.put((lambda: self._check_job(chosen), Future()))
 
     def _count_checks(self, chosen: Collection[Portal], change: int) -> None:
         with self._pending_lock:
@@ -576,12 +643,13 @@ class PortalBrowser:
         try:
             kept = self._ready_page()  # the browser is running (started again if it had closed)
             tab = self._context.new_page()
+            self._renewing = True  # single sign-on may renew the session on the way: its own requests pass
             self._goto(tab, portal, url, timeout=45_000)
-            tab.wait_for_timeout(1500)
+            tab.wait_for_timeout(500)
             if not _on_web(tab.url):
                 return {"id": page_id, "portal": portal.id, "name": name, "signed_in": False, "state": "unreachable",
                         "error": f"{portal.name} did not load"}
-            signed_in = not self._signs_in(tab, portal)
+            signed_in = not self._settle(tab, portal)
             return {"id": page_id, "portal": portal.id, "name": name, "signed_in": signed_in,
                     "state": "signed_in" if signed_in else "signed_out",
                     "title": (tab.title() or "")[:120], "host": urlsplit(tab.url).hostname or ""}
@@ -591,6 +659,7 @@ class PortalBrowser:
                     "error": message.split(". Your steps")[0][:200]}
         finally:
             self._log = None
+            self._renewing = False
             if tab is not None:
                 with contextlib.suppress(Exception):  # already closed
                     tab.close()
@@ -620,6 +689,180 @@ class PortalBrowser:
         except Exception:  # noqa: BLE001 - navigating
             return False
 
+    def _form_shown(self, page: Any) -> bool:
+        """A sign-in field is in front of the person (a password, or an account field): nothing renews by itself."""
+        try:
+            return any(frame.locator(f"{MASKED_FIELD}, input[type=email]:visible").count() for frame in page.frames[:6])
+        except Exception:  # noqa: BLE001 - navigating
+            return False
+
+    def _settle(self, page: Any, portal: Portal, wait_s: float = SETTLE_S) -> bool:
+        """Whether the page still asks for a sign-in once single sign-on has had its time. A portal session that ended
+        is often renewed without anyone: the portal sends the browser to the identity provider, which still knows the
+        person, and back, in a few redirects. Looking once, a moment after the load, caught that half-way and called
+        it signed out. So: not a sign-in page, it is signed in; a sign-in field seen twice, it asks; else wait for the
+        redirects to end, up to `wait_s`."""
+        deadline = time.monotonic() + wait_s
+        shown = 0
+        while self._signs_in(page, portal):
+            shown = shown + 1 if self._form_shown(page) else 0
+            if shown >= 2 or time.monotonic() >= deadline:
+                return True
+            with contextlib.suppress(Exception):  # the page went while waiting: the next look says
+                page.wait_for_timeout(500)
+        return False
+
+    def _renew(self, page: Any, portal: Portal, url: str) -> str | None:
+        """A read met a sign-in: get the sign-in back without the person. Opening the portal's start page lets single
+        sign-on renew the session; where its form shows and the person saved an account, Wizard types it in, once.
+        Returns how it was renewed, or None: the person has to sign in."""
+        self._renewing, self._refused = True, ""
+        try:
+            self._goto(page, portal, url, timeout=45_000)
+            if not self._settle(page, portal):
+                self._note(portal.name, "the sign-in had ended; single sign-on renewed it")
+                return "single sign-on renewed it"
+            if self._auto_sign_in(page, portal):
+                return "Wizard signed in with the account saved in Settings"
+            return None
+        finally:
+            self._renewing = False
+
+    def _may_type(self, url: str) -> bool:
+        """Whether the saved account may be typed into a page at this address: an encrypted page (or this PC itself,
+        for tests) on a portal's host, its company domain or a host the person's own sign-in went through before."""
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        local = host in ("127.0.0.1", "localhost", "::1")
+        return (parts.scheme == "https" or (parts.scheme == "http" and local)) and self.policy.allowed(host)
+
+    def _auto_sign_in(self, page: Any, portal: Portal) -> bool:
+        """Type the person's saved account into the sign-in form on `page`, once, and say whether the portal let it in.
+        This is code: Gemini never sees the form, the account or this step. After a portal refused the account it is
+        not typed again until the person saves it anew, so a wrong password cannot lock their account."""
+        account = self._account()
+        if account is None:
+            return False
+        if account.get("paused"):
+            return False
+        if not self._may_type(page.url):
+            self._note(portal.name, "the sign-in page is on a host Wizard does not type an account into "
+                                    f"({urlsplit(page.url).hostname})")
+            return False
+        try:
+            typed = self._type_account(page, account["username"], account["password"])
+            asks = typed != "sent" or self._settle(page, portal, AUTO_SIGN_IN_S)
+        except Exception as error:  # noqa: BLE001 - the page changed under the typing: counted as not signed in
+            typed, asks = f"the sign-in page could not be filled ({type(error).__name__})", True
+        if not asks:
+            self._note(portal.name, "the sign-in had ended; Wizard signed in with the saved account")
+            return True
+        why = (typed if typed != "sent" else
+               "the portal did not let the saved account in (a wrong password, or it wants a code or an approval "
+               "only you can give)")
+        self._refused = why
+        self._pause_account(account, f"{portal.name}: {why}")
+        self._note(portal.name, f"signing in with the saved account did not work: {why}. Wizard will not try it again "
+                                "until you save the account again")
+        return False
+
+    def _type_account(self, page: Any, username: str, password: str) -> str:
+        """Fill the form: the account name where a field for it is empty, then the password, then Enter. A form that
+        asks for the name first (then the password on the next page) is followed once. Returns "sent", or why not."""
+        named = False
+        for _ in range(3):
+            frame = next((f for f in page.frames[:6] if self._may_type(f.url)
+                          and f.locator(f"{MASKED_FIELD}, {USER_FIELDS}").count()), None)
+            if frame is None:
+                return "the sign-in page shows no field to fill"
+            secret, name = frame.locator(MASKED_FIELD), frame.locator(USER_FIELDS)
+            if secret.count():
+                if name.count() and not name.first.input_value():
+                    name.first.fill(username)
+                secret.first.fill(password)
+                secret.first.press("Enter")
+                return "sent"
+            if named:
+                return "the sign-in asked for something other than a password"
+            name.first.fill(username)
+            name.first.press("Enter")
+            named = True
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not any(f.locator(MASKED_FIELD).count() for f in page.frames[:6]):
+                page.wait_for_timeout(300)
+        return "the sign-in asked for something other than a password"
+
+    # The account Wizard signs in with by itself (opt-in) ----------------------------------------------------------------
+    def _account_file(self) -> dict[str, Any]:
+        text = self._secrets.read(self.account_file) if self._secrets is not None else None
+        try:
+            value = json.loads(text) if text else {}
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _mark(username: str, password: str) -> str:
+        return hashlib.sha256(f"{username}\0{password}".encode()).hexdigest()
+
+    def _account(self) -> dict[str, Any] | None:
+        """The account to sign in with: the one saved in Settings → Portals, else the PC's two environment variables.
+        `paused`: a portal refused this very account, so it is not typed again."""
+        kept = self._account_file()
+        if kept.get("username") and kept.get("password"):
+            found: dict[str, Any] = {"username": str(kept["username"]), "password": str(kept["password"]),
+                                     "source": "settings"}
+        else:
+            user, password = (self._environ.get(ENV_ACCOUNT[0]) or "").strip(), self._environ.get(ENV_ACCOUNT[1]) or ""
+            if not (user and password):
+                return None
+            found = {"username": user, "password": password, "source": "environment"}
+        failed = kept.get("failed") if isinstance(kept.get("failed"), dict) else None
+        if failed and failed.get("mark") == self._mark(found["username"], found["password"]):
+            found["paused"] = {"at": failed.get("at"), "why": failed.get("why")}
+        return found
+
+    def _pause_account(self, account: dict[str, Any], why: str) -> None:
+        """Remember, in the protected file, that this account was refused: it is not typed again as it is."""
+        if self._secrets is None:
+            return
+        kept = self._account_file()
+        kept["failed"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "why": why[:300],
+                          "mark": self._mark(account["username"], account["password"])}
+        with contextlib.suppress(OSError):
+            self._secrets.write(self.account_file, json.dumps(kept))
+
+    def account_state(self) -> dict[str, Any]:
+        """What Settings → Portals shows of the account: whether one is set, its name and where it comes from, and
+        whether a portal refused it. Never the password."""
+        account = self._account()
+        return {"can_save": self._secrets is not None,
+                # Windows' own protection (DPAPI). Elsewhere (a developer's machine) the store is a file only this
+                # account can read, and the page says so instead of calling it protected.
+                "protected": getattr(self._secrets, "kind", None) == "dpapi",
+                "on": account is not None and not account.get("paused"),
+                "username": account["username"] if account else None, "source": account["source"] if account else None,
+                "paused": account.get("paused") if account else None,
+                "environment": list(ENV_ACCOUNT)}
+
+    def set_account(self, username: str, password: str) -> dict[str, Any]:
+        """Save the account Wizard signs in with (the person's choice, in Settings → Portals), in the secret store."""
+        username = username.strip()
+        if self._secrets is None:
+            raise PortalError("no_secret_store", "This Wizard has no protected store for a sign-in account.")
+        if not username or not password or len(username) > 200 or len(password) > 500 or any(ord(c) < 32 for c in username + password):
+            raise PortalError("invalid_account", "Give the user name and the password you sign in to the portals with.")
+        self._secrets.write(self.account_file, json.dumps({"username": username, "password": password}))
+        self._note("the person", "saved the account Wizard signs in with")
+        return self.account_state()
+
+    def clear_account(self) -> dict[str, Any]:
+        """Forget the saved account: Wizard asks the person to sign in again when single sign-on cannot renew."""
+        with contextlib.suppress(OSError):
+            self.account_file.unlink(missing_ok=True)
+        self._note("the person", "removed the saved account")
+        return self.account_state()
+
     # Gemini's steps ----------------------------------------------------------------------------------------------------
     def _ready_page(self) -> Any:
         if self._headed:
@@ -644,49 +887,76 @@ class PortalBrowser:
         raise AssertionError("unreachable")
 
     def execute(self, portal: Portal, steps: list[dict[str, Any]], params: dict[str, Any]) -> dict[str, Any]:
-        """Run Gemini's steps on the browser thread; see portal_tools.Step for what each step does."""
-        def job() -> dict[str, Any]:
-            self._log = CallLog()
+        """Run Gemini's steps on the browser thread; see portal_tools.Step for what each step does. A read that meets
+        a sign-in is renewed by Wizard where it can be (_renew) and run once more; `recovered` in the result says so.
+        Only a sign-in Wizard could not renew raises sign_in_required, and marks the portal as needing the person."""
+        def attempt(page: Any, started: float) -> tuple[list[dict[str, Any]], PortalError | None, Any]:
+            assert self._log is not None
             outputs: list[dict[str, Any]] = []
             stopped: PortalError | None = None
-            started = time.monotonic()
-            try:
-                page = self._ready_page()
-                # A new page, or the error page a load that failed left behind: the portal's start page first.
-                if not _on_web(page.url) and steps and steps[0].get("action") not in ("goto", "request"):
-                    self._goto(page, portal, portal.url, timeout=60_000)
-                for index, step in enumerate(steps):
-                    if time.monotonic() - started > CALL_LIMIT_S - 20:
-                        stopped = PortalError("browser_timeout", f"Stopped before step {index + 1}: the steps took too long.")
-                        break
-                    page = self._page or page
-                    refused_before = len(self._log.blocked)
-                    try:
-                        result = self._step(page, portal, step, params)
-                    except PortalError as error:
-                        stopped = PortalError(error.code, f"Step {index + 1} ({step.get('action')}): {error.message}")
-                        break
-                    except Exception as error:  # noqa: BLE001 - Playwright's own errors, in words
-                        refused = self._log.blocked[refused_before:]
-                        code = "request_refused" if refused else "step_failed"
-                        stopped = PortalError(code, f"Step {index + 1} ({step.get('action')}) failed: {_first_line(error)}.")
-                        break
-                    if result is not None:
-                        outputs.append({"step": index + 1, "action": step.get("action"),
-                                        "name": step.get("save_as") or None, **result})
+            # A new page, or the error page a load that failed left behind: the portal's start page first.
+            if not _on_web(page.url) and steps and steps[0].get("action") not in ("goto", "request"):
+                self._goto(page, portal, portal.url, timeout=60_000)
+            for index, step in enumerate(steps):
+                if time.monotonic() - started > CALL_LIMIT_S - 20:
+                    stopped = PortalError("browser_timeout", f"Stopped before step {index + 1}: the steps took too long.")
+                    break
                 page = self._page or page
-                if self._signs_in(page, portal):
-                    self._read_was(portal, page, signed_in=False)
-                    raise PortalError("sign_in_required",
-                                      f"{portal.name} asks for a sign-in in Wizard's browser: the person's sign-in to it "
-                                      "has ended, as portals end it after a while. Tell the user to press Sign in on "
-                                      "the yellow bar at the top of Wizard (or 'Sign in to the portals' in Settings → "
-                                      f"Portals), sign in to {portal.name} in the window that opens, then close it and "
-                                      "ask again. Answer with what the other sources read meanwhile.")
+                refused_before = len(self._log.blocked)
+                try:
+                    result = self._step(page, portal, step, params)
+                except PortalError as error:
+                    stopped = PortalError(error.code, f"Step {index + 1} ({step.get('action')}): {error.message}")
+                    break
+                except Exception as error:  # noqa: BLE001 - Playwright's own errors, in words
+                    refused = self._log.blocked[refused_before:]
+                    code = "request_refused" if refused else "step_failed"
+                    stopped = PortalError(code, f"Step {index + 1} ({step.get('action')}) failed: {_first_line(error)}.")
+                    break
+                if result is not None:
+                    outputs.append({"step": index + 1, "action": step.get("action"),
+                                    "name": step.get("save_as") or None, **result})
+            return outputs, stopped, self._page or page
+
+        def job() -> dict[str, Any]:
+            self._log = CallLog()
+            started = time.monotonic()
+            self._used[portal.id] = started
+            recovered = None
+            try:
+                outputs, stopped, page = attempt(self._ready_page(), started)
+                needs_session = stopped is not None and stopped.code == "session_needed"
+                if needs_session or self._signs_in(page, portal):  # the read met a sign-in: its steps did not read
+                    late = time.monotonic() - started > RENEW_BY_S
+                    if needs_session or self._settle(page, portal):
+                        recovered = self._renew(page, portal, self._start_for(portal, steps, page))
+                    else:  # single sign-on was already on its way back while the steps ran
+                        recovered = "single sign-on renewed it"
+                        self._note(portal.name, "the sign-in had ended; single sign-on renewed it")
+                    if recovered is None:
+                        why = self._why_not_renewed()
+                        self._read_was(portal, page, signed_in=False, why=why)
+                        self._note(portal.name, f"a read needed it and its sign-in had ended; {why}")
+                        raise PortalError("sign_in_required", _ask_person(portal, why))
+                    if late:  # the steps already took most of the call: the next call reads, signed in
+                        self._read_was(portal, self._page or page, signed_in=True)
+                        raise PortalError("session_renewed",
+                                          f"{portal.name}'s sign-in had ended during this read; {recovered}. Nothing was "
+                                          "read in this call: send the same call once more.")
+                    self._log = CallLog()  # what the steps did before the sign-in came back is not the read's log
+                    outputs, stopped, page = attempt(self._page or page, started)
+                    if self._settle(page, portal, 3):
+                        why = "it was renewed, and the portal asked again during the read"
+                        self._read_was(portal, page, signed_in=False, why=why)
+                        self._note(portal.name, f"a read needed it; {why}")
+                        raise PortalError("sign_in_required", _ask_person(portal, why))
                 self._read_was(portal, page, signed_in=True)
                 if stopped is not None and not outputs:
                     raise stopped
                 result = {"outputs": outputs, **self._page_state(page), "log": self._finish_log()}
+                if recovered:
+                    result["recovered"] = (f"{portal.name}'s sign-in had ended: {recovered}, and the steps ran again "
+                                           "from the first. This result is the second run's.")
                 if stopped is not None:
                     result["stopped"] = {"code": stopped.code, "message": stopped.message,
                                          "note": "The steps before this one ran; their results are above."}
@@ -706,6 +976,29 @@ class PortalBrowser:
             finally:
                 self._log = None
         return self.run(job)
+
+    def _start_for(self, portal: Portal, steps: list[dict[str, Any]], page: Any) -> str:
+        """The start page of the portal application the steps read (the Big Data Portal has two): the one whose host
+        the first address among the steps names, else the portal's own."""
+        for step in steps:
+            if step.get("url"):
+                host = (urlsplit(_address(portal, str(step["url"]), getattr(page, "url", "") or "")).hostname or "").lower()
+                found = next((url for _, _, url in portal.pages if (urlsplit(url).hostname or "").lower() == host), None)
+                if found:
+                    return found
+                break
+        return portal.url
+
+    def _why_not_renewed(self) -> str:
+        account = self._account()
+        if self._refused:
+            return f"single sign-on showed its sign-in form, and {self._refused}; Wizard does not type that account again"
+        if account is None:
+            return "single sign-on showed its sign-in form, and no account is saved for Wizard to sign in with"
+        if account.get("paused"):
+            return ("single sign-on showed its sign-in form, and the saved account is not used since a portal refused "
+                    f"it on {str(account['paused'].get('at') or '')[:10]}")
+        return "single sign-on showed its sign-in form, on a page Wizard does not type the saved account into"
 
     def _goto(self, page: Any, portal: Portal, url: str, wait_until: str = "domcontentloaded", timeout: int = 45_000) -> Any:
         """page.goto, sent once more a moment later when the connection dropped (a page load only reads). A portal that
@@ -991,6 +1284,14 @@ def _client_running(page: Any) -> bool:
     return False
 
 
+def _ask_person(portal: Portal, why: str) -> str:
+    """What Gemini reads when a read needed a portal and Wizard could not sign in by itself."""
+    return (f"{portal.name} asks for a sign-in in Wizard's browser, and Wizard could not renew it by itself ({why}). "
+            f"Wizard is asking the person to sign in to {portal.name} now (the yellow bar at the top of Wizard, or "
+            "Settings → Portals); it does not wait for them. Do not call this portal again in this answer: answer with "
+            f"what the other sources read and say what {portal.name} would have added.")
+
+
 def _address(portal: Portal, url: str, current: str = "") -> str:
     """A step's address: absolute, or a path on the portal application the page is on (the Big Data Portal's
     information catalog or Superset), else on the portal's start page."""
@@ -1024,11 +1325,13 @@ class PortalBrowsers:
     """One browser per person, made when first needed."""
 
     def __init__(self, settings: PortalSettings, home_for: Callable[[str], Path],
-                 launcher: Callable[..., Any] | None = None, secrets: SecretStore | None = None):
+                 launcher: Callable[..., Any] | None = None, secrets: SecretStore | None = None,
+                 environ: Mapping[str, str] | None = None):
         self.settings = settings
         self.home_for = home_for
         self.launcher = launcher
         self.secrets = secrets
+        self.environ = environ  # where the sign-in account's two variables are read from (None: this process's own)
         self._browsers: dict[str, PortalBrowser] = {}
         self._lock = threading.Lock()
 
@@ -1037,7 +1340,7 @@ class PortalBrowsers:
             browser = self._browsers.get(user_id)
             if browser is None:
                 browser = PortalBrowser(self.settings, self.home_for(user_id) / "portal-browser", self.launcher,
-                                        self.secrets)
+                                        self.secrets, self.environ)
                 self._browsers[user_id] = browser
             return browser
 

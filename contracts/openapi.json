@@ -3085,8 +3085,25 @@
     "/api/v1/portals/sign-in": {
       "post": {
         "summary": "Portals Sign In",
-        "description": "Opens a visible window of Wizard's browser on this PC, one tab per portal, for the person to sign in.",
+        "description": "Opens a visible window of Wizard's browser on this PC for the person to sign in: one tab per portal named\n(the ones a read needed, from the yellow bar), or per portal configured when none is (Settings → Portals).",
         "operationId": "portals_sign_in_api_v1_portals_sign_in_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SignInBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -3096,6 +3113,16 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Portals Sign In Api V1 Portals Sign In Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -3136,6 +3163,85 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Portals Check Api V1 Portals Check Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mapping/health": {
+      "get": {
+        "summary": "Mapping Health",
+        "description": "How well Wizard knows each platform this person has (Settings → Mapping health, developer mode): coverage by\nmaturity state, the last verification, how reads went and the failures still open. Metadata only.",
+        "operationId": "mapping_health_api_v1_mapping_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Mapping Health Api V1 Mapping Health Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/portals/account": {
+      "put": {
+        "summary": "Portals Save Account",
+        "operationId": "portals_save_account_api_v1_portals_account_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PortalAccountBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Portals Save Account Api V1 Portals Account Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Portals Forget Account",
+        "operationId": "portals_forget_account_api_v1_portals_account_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Portals Forget Account Api V1 Portals Account Delete"
                 }
               }
             }
@@ -3960,6 +4066,29 @@
         "title": "PastedCodeBody",
         "description": "What the person pasted to finish a ChatGPT or Claude sign-in: a code, `code#state`, or the address the browser\nended on."
       },
+      "PortalAccountBody": {
+        "properties": {
+          "username": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Username"
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Password"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "PortalAccountBody"
+      },
       "PromptQueueBody": {
         "properties": {
           "text": {
@@ -4233,6 +4362,28 @@
           "section"
         ],
         "title": "SettingsTestBody"
+      },
+      "SignInBody": {
+        "properties": {
+          "portals": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 10
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Portals"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "SignInBody"
       },
       "SteerBody": {
         "properties": {

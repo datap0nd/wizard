@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 
 from wizard_agent import outbound
-from wizard_connectors import dashboards
+from wizard_connectors import dashboards, portals
 from wizard_connectors.metronome import MetronomeConfigError
 from wizard_connectors.metronome import settings_from as metronome_settings
 from wizard_connectors.paths import ROOT
@@ -228,6 +228,11 @@ FIELDS = [
           "chrome", ("chrome", "msedge")),
     Field("WIZARD_PORTAL_HOSTS", "Other hosts the portals need", "portals",
           "Only when sign-in or a portal uses a host outside the company domain, e.g. login.microsoftonline.com.", ""),
+    Field("WIZARD_PORTAL_KEEP_SIGNED_IN_H", "Keep portals signed in", "portals",
+          "For this long after Wizard last read a portal, it touches the portal every few minutes so the portal does "
+          "not end your sign-in for inactivity, and leaves its background browser running meanwhile. 0 switches it "
+          "off: the browser closes after ten minutes and you sign in again more often.", "8", low=0,
+          high=portals.MAX_KEEP_SIGNED_IN_H, unit="hours"),
     Field(source_order.KEY, "Order", "sources", "Move a source up or down, put it on the same level as the one above, "
           "say in a line what it is for, or keep it for when someone asks. A source not listed (a portal set up later) "
           "comes last."),

@@ -64,7 +64,7 @@ Quick setup is always at the top of Settings, and in the menu of Wizard's icon n
 | **Settings file** | Press **Choose the settings file…** and pick `wizard.provision`. Wizard checks it, stores it safely and restarts in a few seconds. Then delete the file: it holds passwords. |
 | **Gemini** | Press **Sign in with Google** and sign in with your company account. Google shows a code: copy it, paste it into Wizard and press **Link**. |
 | | Prefer ChatGPT or Claude? Skip this step and set them up under **Your account** instead (see [Choose your model](#choose-your-model)). |
-| **Portals** | Press **Sign in to the portals**. A browser window opens with one tab per portal. Sign in to each as usual, then close the window. |
+| **Portals** | Press **Sign in to the portals**. A browser window opens with one tab per portal. Sign in to each as usual, then close the window. Wizard then keeps you signed in while you use a portal and renews the sign-in by itself where it can. |
 | **Check** | Press **Test the connections**. Each one should turn green. |
 
 <p align="center"><img src="docs/images/readme/setup-file.png" alt="Quick setup, step 3: choose the company settings file" width="640"><br>
@@ -137,11 +137,36 @@ Wizard checks for a new version by itself. When one is ready, choose **Install u
 next to the clock, or press **Update** in Settings → Version and updates. It takes about a minute, and your analyses
 and settings stay.
 
+## Let Wizard sign in by itself
+
+Portals end your sign-in after a while. Wizard does three things so you are rarely asked:
+
+1. **It keeps the sign-in going.** For eight hours after it last read a portal, Wizard touches the portal every few
+   minutes in the background so the portal does not sign you out for inactivity.
+2. **It lets single sign-on renew it.** When a portal's session ended but the company sign-in still knows you, Wizard
+   waits for it and carries on. You see nothing.
+3. **It can sign in with your account** (optional). In **Settings → Portals → Let Wizard sign in by itself**, save the
+   user name and password you use for the portals. When a portal shows its sign-in form, Wizard fills it in for you.
+
+About the saved account:
+
+- It is kept in Windows' protected store on your PC, readable only by your Windows account. Nobody else's Wizard gets
+  it, it is never shown again on screen, and the AI model never sees it.
+- Wizard tries it **once**. If the portal refuses (a changed password, or the portal wants a code or an approval on
+  your phone), Wizard stops using it and asks you to sign in. Save the account again after you change your password.
+- It cannot answer a code or a phone approval. If your portals ask for one each time, you still sign in yourself.
+- **Remove it** deletes it from the PC.
+- Your IT team can instead set two Windows environment variables for your account, `WIZARD_PORTAL_SIGN_IN_USER` and
+  `WIZARD_PORTAL_SIGN_IN_PASSWORD`. Saving it in Settings is safer: an environment variable can be read by any
+  program you run.
+
+When Wizard still cannot get in, the tab turns yellow and names **only the portal your question needed**.
+
 ## If something goes wrong
 
 | You see | What to do |
 |---|---|
-| The tab at the top turns **yellow: "Sign in again"** | A portal ended your sign-in, which portals do now and then. Click the tab and sign in again in the window that opens. |
+| The tab at the top turns **yellow: "Sign in again"** | Your question needed a portal that had ended your sign-in, and Wizard could not sign in again by itself. Click the tab and sign in to that portal in the window that opens. Wizard asks only for a portal a question needed. To be asked less often, see [Let Wizard sign in by itself](#let-wizard-sign-in-by-itself). |
 | **"Link your Gemini account"** | Click the person icon at the top right, then **Sign in with Google**, as in Quick setup. |
 | **"Wizard could not finish this answer"** | Press **Error details**, then **Copy details**, and send them to the person who runs Wizard for your team. |
 | **"Wizard stopped"** | Right-click Wizard's icon next to the clock and choose **Restart Wizard**. |
@@ -197,7 +222,8 @@ The same menu beside the question box keeps that in hand:
   when you use Gemini yourself. If you choose ChatGPT or Claude instead, they go to OpenAI or Anthropic under the
   account you signed in with (for Claude Code, the account Claude Code is signed in to): use only an account your
   company allows for its data.
-- Wizard never sees or stores your passwords. Its own browser keeps your portal sign-ins, as any browser does.
+- Wizard stores no password unless you save one yourself (see [Let Wizard sign in by itself](#let-wizard-sign-in-by-itself)).
+  Its own browser keeps your portal sign-ins, as any browser does.
 - Your analyses stay on your PC.
 
 To remove Wizard, open Windows **Settings → Apps**, find **Wizard** and choose **Uninstall**. Your analyses and

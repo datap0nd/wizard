@@ -48,11 +48,15 @@ user they exist and suggest opening them, but cannot read their numbers through 
 ## Live portal reads in the person's own browser
 
 ASAP, GSCM and the Big Data Portal are read live a different way: in the person's own **Wizard browser** (Chrome or
-Edge driven by Playwright, Wizard's own profile, signed in by the person once in a visible window). Gemini writes its
+Edge driven by Playwright, Wizard's own profile, signed in by the person once in a visible window; Wizard then keeps
+the session alive and renews it by itself, see [the decision](decisions/2026-12-14-portal-sign-in-by-itself.md)). Gemini writes its
 own steps and page scripts with `portal_run` after reading `portal_guide`, which carries what Metronome learned driving
 each portal (`wizard_connectors/portal_guides/`, helpers in `portal_helpers.js`). It prefers the portals' own data
 requests (MicroStrategy menu and report requests, Nexacro SSV transactions, Superset's API) to clicking through
-screens, and keeps scripts that worked with `portal_save_script`. Writes, other hosts and forbidden clicks are refused
+screens, and keeps scripts that worked with `portal_save_script` (a candidate until a run of it returned rows, then a
+version in the portal's shared map). Each mapped report has a maturity derived from evidence, each read says what it
+came to (`retrieval`), and `wizard_mapping_health` reports coverage per platform
+([decision](decisions/2026-12-14-mapping-maturity-and-recovery.md)). Writes, other hosts and forbidden clicks are refused
 inside the tool; evidence is `LIVE` / `BROWSER_SESSION`. Configure the addresses in Settings → Portals
 (`WIZARD_PORTAL_ASAP_URL`, `WIZARD_PORTAL_GSCM_URL`, and for the Big Data Portal both `WIZARD_PORTAL_BDP_CATALOG_URL`
 and `WIZARD_PORTAL_BDP_URL`). [Decision](decisions/2026-10-23-portal-browser.md).

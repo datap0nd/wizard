@@ -38,7 +38,19 @@ last page between calls, so you can explore step by step.
    and the change shows. `portal_save_script` keeps your steps under a name with parameters (`P.name` in scripts,
    `{{name}}` elsewhere). Next time, `portal_run(script=..., params=[...])` answers without exploring. Put it in the
    map too (`portal_map_save`: the report, a business summary, what it is for and not for, its filters, its request,
-   the script's name), so any question finds it.
+   the script's name), so any question finds it. A saved script is a **candidate** on this PC until one run of it
+   returns rows; that run puts it in the shared map, as a new version. A read of your own that returned rows is kept
+   as a candidate too (the result's `candidate`): `portal_save_script(candidate=...)` saves it without sending the
+   steps again. `portal_script_sync` says how each script stands against the shared map (missing, stale, conflict).
+6. **Read what the read came to.** A `portal_run` that ran is not a read that returned data: its `retrieval` says
+   `completed`, `partial` (it stopped part-way, or columns are gone), `empty` (it ran and answered no rows), `no_data`,
+   `failed` or `blocked`, with the kind of failure and what to do next. An error says its `kind` and whether the same
+   call may be sent again (`retry_same_call`). Read it before the next call: a call that failed for a reason the same
+   call cannot change is refused when sent again, and the error lists the ways already tried.
+7. **Each report has a maturity** the map works out from evidence: discovered, identified, inspected, executable,
+   verified, stale or blocked. A verified report is never lowered by a save or by a read that failed. In mapping,
+   `portal_discover` lists the portal's reports from its own menu and adds the missing ones; `portal_map(todo=true)`
+   lists where to go on.
 
 ## The W helpers (in every evaluate step)
 
@@ -75,11 +87,15 @@ A refused request makes the step fail with `request_refused`; use another route.
 
 ## Signing in
 
-If a portal shows a sign-in page, the call fails with `sign_in_required`: the person's sign-in to it has ended, as
-portals end it after a while. Tell the person to press **Sign in** on the yellow bar at the top of Wizard (or **Settings
-→ Portals → Sign in to the portals**), sign in in the window that opens, close it and ask again; answer meanwhile with
-what the other sources read. Never type a password or a code. Wizard checks the sign-in itself before each answer and
-shows the person which portals need it; you are not told and need not check.
+Wizard keeps the portals signed in and renews a sign-in that ended by itself (single sign-on, or the account the
+person saved in Settings → Portals), then runs your steps again: you see the rows, with `recovered` saying so. A call
+that ends with `session_renewed` was renewed too late to run twice: send it once more.
+
+Only when Wizard could not renew it does a call fail with `sign_in_required`. The error says why. Wizard shows the
+person a yellow bar for that portal alone; tell them to press **Sign in** there, sign in in the window that opens,
+close it and ask again. Answer meanwhile with what the other sources read, and say that this portal was not read.
+Never type a password or a code, never fill a sign-in form with your own steps, and do not open a portal only to see
+whether it is signed in.
 
 ## Honesty
 
