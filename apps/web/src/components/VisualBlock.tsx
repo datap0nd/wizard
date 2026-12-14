@@ -174,7 +174,7 @@ export function VisualBlock({visual, onEvidence}: {visual: Visual; onEvidence?: 
       </div>
       <div className="mt-3">{view === 'data' ? <VisualTable visual={visual} /> : visual.kind === 'heatmap' ? <Heatmap visual={visual} /> : <Chart visual={visual} />}</div>
       <p className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
-        <span>Prepared by Gemini from</span>
+        <span>Prepared by Wizard from</span>
         {visual.evidence_ids.length ? visual.evidence_ids.map(id => <button key={id} type="button" onClick={() => onEvidence?.(id)} className="rounded bg-accent-soft px-1.5 font-medium text-accent hover:bg-accent-line/60">{id}</button>)
           : <span className="font-medium text-warn">no cited evidence</span>}
         {visual.note && <span>· {visual.note}</span>}

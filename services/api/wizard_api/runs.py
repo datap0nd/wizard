@@ -28,6 +28,7 @@ from wizard_connectors.tools.systems import ASK_FOR_SYSTEM, SystemChoice, offere
 from wizard_connectors.tools.task_tools import TASK_FILE_NAMES
 
 from . import source_order
+from . import usage as usage_guard
 from .attachments import AttachmentError, Attachments
 from .attachments import public as public_attachment
 from .awake import KeepAwake
@@ -74,7 +75,7 @@ TASK_REREADS = frozenset({"wizard_task_files", "wizard_kb_note_source", "wizard_
 # Why a run could not run at all: a task's rounds stop at once instead of trying the next round.
 CANNOT_RUN = ("gemini_signin_required", "chatgpt_signin_required", "claude_signin_required",
               "claude_code_signin_required", "runtime_unavailable",
-              "model_quota", "model_permission_denied", "gemini_project_unresolved")
+              "model_quota", "model_permission_denied", "gemini_project_unresolved", "usage_guard")
 # A new chat's name from Gemini (owner, 30 Oct 2026): asked beside the first answer; the answer waits at most this long
 # for it before it is shown finished, so the chat list it refreshes already has the name.
 TITLE_WAIT_S = 5.0
@@ -302,6 +303,13 @@ class ActiveRun:
     warnings: list[str] = field(default_factory=list)
     session: dict[str, Any] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=dict)
+    # What this run's model steps used, by provider (the runtimes' model_usage events): model, input, cached, output,
+    # units, steps and, where the provider says it, cost_usd.
+    usage: dict[str, dict[str, Any]] = field(default_factory=dict)
+    paid: str | None = None  # the provider whose usage the guard watches in this run (ChatGPT, Claude); None: Gemini only
+    budget: int | None = None  # the units this answer may use of it before it must be written (the person's usage guard)
+    budget_said: bool = False
+    turn: dict[str, Any] = field(default_factory=dict)  # who is working now in an Eco run (the model_turn event)
     last_tool: str = ""    # the last tool call and how it ended, for Error details
     last_status: str = ""  # the last status line the stage showed, for Error details
     waits: int = 0         # times Wizard waited for Gemini (not shown on the stage), for Error details
@@ -406,6 +414,15 @@ class Bridge:
 
     def step_took(self, seconds: float) -> None:
         self.run.slowest_step = max(self.run.slowest_step, seconds)
+
+    def handover(self) -> dict[str, Any]:
+        run, store = self.run, self.manager.store
+        mine = set(run.evidence_ids)
+        return {"findings": "".join(run.segment).strip() or (run.notes[-1] if run.notes else ""), "asked": run.asked,
+                "evidence": [e for e in store.evidence(run.conversation_id) if e["id"] in mine and e["id"] not in run.rejected],
+                "visuals": store.visuals(run.conversation_id, run.id), "decks": store.decks(run.conversation_id, run.id),
+                "notes": [str(s.get("text") or "") for s in run.steers if s["kind"] == "note" and s.get("text")],
+                "rejected": list(run.rejected)}
 
 
 def portal_name(services: Services, system: Any) -> str:
@@ -613,6 +630,7 @@ class RunManager:
         # Whose model answers a person's runs (providers.py: Gemini, ChatGPT or Claude under their own sign-in, and the
         # model they chose); None: the one runtime above answers everyone.
         self.pick: Callable[[Identity], AgentRuntime] | None = None
+        self.usage: usage_guard.UsageGuard | None = None  # set by the app: what answers use, and the person's limits
         self.active: dict[str, ActiveRun] = {}
         self._semaphore: asyncio.Semaphore | None = None
         self.attachments = Attachments(settings, store)
@@ -687,6 +705,21 @@ class RunManager:
 
     def agent(self, run: ActiveRun) -> AgentRuntime:
         return run.agent or self.runtime
+
+    def who(self, run: ActiveRun) -> str:
+        """Whose model is working in this run, as the person reads it (Gemini, ChatGPT, Claude): in an Eco run, the
+        one at work now."""
+        return str(run.turn.get("by") or getattr(self.agent(run), "name", "Gemini"))
+
+    @staticmethod
+    def paid_provider(agent: AgentRuntime, kind: str) -> str | None:
+        """The provider whose usage the guard watches for a run: the person's ChatGPT or Claude. In Eco that is the
+        model that plans and writes, and only a question uses it (everything else runs on Gemini alone)."""
+        lead = getattr(agent, "lead", None)
+        if lead is not None:
+            return usage_guard.provider_of(lead.kind) if kind == "ask" else None
+        provider = usage_guard.provider_of(agent.kind)
+        return provider if provider in usage_guard.PAID else None
 
     def cancel(self, user_id: str, run_id: str) -> bool:
         run = self.active.get(run_id)
@@ -805,8 +838,9 @@ class RunManager:
         if kind == "text_delta":
             run.segment.append(str(payload.get("text", "")))
         # A note the person sent is read before Gemini goes on: what it wrote until then is an interim note, not the answer.
+        cli = getattr(getattr(self.agent(run), "worker", None), "kind", run.runtime_kind) == "gemini-cli"
         boundary = kind == "steer_read" or ((kind == "model_tool_trace" and payload.get("phase") == "use")
-                                            if run.runtime_kind == "gemini-cli" else kind == "tool_started")
+                                            if cli else kind == "tool_started")
         if boundary and "".join(run.segment).strip():
             text = "".join(run.segment).strip()
             run.segment.clear()
@@ -814,6 +848,20 @@ class RunManager:
             self._publish(run, "note", {"text": text})
         elif boundary:
             run.segment.clear()
+        if kind == "findings":
+            # An Eco run: what Gemini wrote last is its findings for the model that writes the answer, not the answer.
+            text = "".join(run.segment).strip()
+            run.segment.clear()
+            if text:
+                self._publish(run, "note", {"text": text, "role": "findings", "by": payload.get("by")})
+            return
+        if kind == "eco_answer_failed":
+            run.segment.clear()  # what the lead had written of its answer is dropped: Gemini's findings follow
+        elif kind == "model_turn":
+            run.turn = dict(payload)
+        elif kind == "model_usage":
+            before = int(run.usage.get(run.paid or "", {}).get("units") or 0)
+            payload = self._spent(run, payload)
         if kind == "agent_session":
             run.session = payload
             self.store.update_run(run.id, session_id=payload.get("session_id"), model=payload.get("model") or self.agent(run).model)
@@ -827,6 +875,57 @@ class RunManager:
             run.waits += 1
             run.waited_s += float(payload.get("seconds") or 0)
         self._publish(run, kind, payload)
+        if kind == "model_usage" and run.budget and run.paid and not run.ended:
+            used = int(run.usage.get(run.paid, {}).get("units") or 0)
+            if before >= usage_guard.HARD_STOP * run.budget and payload.get("provider") == run.paid:
+                # The model was told to write its answer at the budget and kept going (a runtime that runs its own
+                # loop): the run stops here rather than use the plan up. The step that crossed the line is not the one
+                # stopped (it may have been the answer): the one after it is.
+                raise AgentFailure("usage_guard", f"Wizard stopped this run: it used twice its usage budget of "
+                                   f"{usage_guard.NAMES[run.paid]} ({usage_guard.short(used)} weighted tokens; the guard "
+                                   f"allows about {usage_guard.short(run.budget)} an answer). Ask a narrower question, "
+                                   "switch on Eco, or change the guard in the model menu beside the question box.")
+
+    def _spent(self, run: ActiveRun, payload: dict[str, Any]) -> dict[str, Any]:
+        """One model step's tokens: added to the run's own count and the person's day, and sent on with the run's total
+        so the page can show it."""
+        provider = str(payload.get("provider") or "gemini")
+        kept = run.usage.setdefault(provider, {"model": payload.get("model"), "input": 0, "cached": 0, "output": 0,
+                                               "units": 0, "steps": 0})
+        for key in ("input", "cached", "output"):
+            kept[key] += int(payload.get(key) or 0)
+        kept["steps"] += 1 if payload.get("input") or payload.get("output") else 0  # a cost-only report is not a step
+        kept["model"] = payload.get("model") or kept["model"]
+        kept["units"] = usage_guard.units(kept["input"], kept["cached"], kept["output"])
+        if isinstance(payload.get("cost_usd"), int | float):
+            kept["cost_usd"] = round(float(kept.get("cost_usd") or 0.0) + float(payload["cost_usd"]), 6)
+        if self.usage is not None:
+            with contextlib.suppress(Exception):  # counting never stops an answer
+                self.usage.record(run.identity.id, payload)
+        return {**payload, "units": kept["units"], "budget": run.budget if provider == run.paid else None}
+
+    def _over_budget(self, run: ActiveRun) -> str | None:
+        """Why this run must stop gathering data, when it has used its answer budget; None while it has not."""
+        if not run.budget or not run.paid:
+            return None
+        used = int(run.usage.get(run.paid, {}).get("units") or 0)
+        if used < run.budget:
+            return None
+        if not run.budget_said:
+            run.budget_said = True
+            level = self.usage.level(run.identity.id).name if self.usage else "Standard"
+            message = (f"Wizard stopped gathering data: this answer reached its usage budget of "
+                       f"{usage_guard.NAMES[run.paid]} (guard: {level}, about {usage_guard.short(run.budget)} weighted "
+                       "tokens an answer). The answer is written from what was found. The guard is in the model menu "
+                       "beside the question box.")
+            run.warnings.append(message)
+            self._publish(run, "warning", {"message": message})
+        return "This run has used its usage budget."
+
+    def _left(self, run: ActiveRun) -> float:
+        """Seconds this run's model may still work: its time limit, less what an Eco run keeps for the answer's writer."""
+        reserve = float(getattr(self.agent(run), "reserve_s", 0)) if run.kind == "ask" else 0.0
+        return self.settings.run_timeout_s - reserve - (time.monotonic() - run.started)
 
     def _publish(self, run: ActiveRun, kind: str, payload: dict[str, Any]) -> None:
         run.seq += 1
@@ -967,7 +1066,14 @@ class RunManager:
             return ToolOutcome(False, {}, 0, "loop_stopped",
                                "This run keeps repeating calls. Stop gathering data and write your answer now with what you "
                                "have; say what is missing.")
-        left = self.settings.run_timeout_s - (time.monotonic() - run.started)
+        over = self._over_budget(run)
+        if over:
+            self._answer_due(run, over)
+            return ToolOutcome(False, {}, 0, "usage_budget_reached",
+                               f"{over} Stop gathering data and write your answer now with what you have; say what is "
+                               "missing, and that the person can ask for the rest in a follow-up." + (
+                                   " Save what you have first." if run.kind in ("task", "explore") else ""))
+        left = self._left(run)
         if run.started and left < wrap_up_window(self.settings.run_timeout_s, run.slowest_step):
             self._answer_due(run, f"About {max(1, round(left / 60))} minute(s) remain before this run's time limit.")
             return ToolOutcome(False, {}, 0, "time_nearly_up",
@@ -989,7 +1095,11 @@ class RunManager:
         steps is left before the time limit. None otherwise; asking the person alone does not make it due."""
         if not run.started:
             return None
-        left = self.settings.run_timeout_s - (time.monotonic() - run.started)
+        left = self._left(run)
+        if run.answer_due is None:
+            over = self._over_budget(run)
+            if over:
+                self._answer_due(run, over)
         why = run.answer_due
         if left < last_step_window(self.settings.run_timeout_s, run.slowest_step):
             why = f"About {max(1, round(left / 60))} minute(s) remain before this run's time limit."
@@ -1309,14 +1419,27 @@ class RunManager:
             async with self.semaphore:
                 self.store.update_run(run.id, status="running")
                 agent = self.agent(run)
+                parts = getattr(agent, "parts", None)
                 await self.emit(run, "run_started", {"run_id": run.id, "kind": run.kind, "runtime": agent.kind,
-                                                     "runtime_label": agent.label(), "model": agent.model})
+                                                     "runtime_label": agent.label(), "model": agent.model,
+                                                     "name": getattr(agent, "name", "Gemini"),
+                                                     "eco": parts() if parts else None})
                 home = self.settings.user_home(run.identity.id)
                 ready = await agent.readiness(home, run.identity.email)
                 if not ready.get("ready"):  # never another person's sign-in: the run says which one is missing
                     code = ready.get("code") or ("gemini_signin_required" if "Link" in str(ready.get("reason"))
                                                  else "runtime_unavailable")
                     raise AgentFailure(str(code), str(ready.get("reason")))
+                # The person's usage guard: a provider whose day's budget is used does not start another run, and this
+                # answer gets its own budget (the tool gate stops the gathering there).
+                run.paid = self.paid_provider(agent, run.kind)
+                budget_usd = None
+                if self.usage is not None and run.paid:
+                    refused = self.usage.refusal(run.identity.id, run.paid)
+                    if refused:
+                        raise AgentFailure("usage_guard", refused)
+                    run.budget = self.usage.answer_budget(run.identity.id, run.paid)
+                    budget_usd = self.usage.claude_left(run.identity.id) if run.paid == "claude-code" else None
                 if run.kind not in LANES:  # a question (and its check or brief), not a mapping round or a task
                     run.sign_in_check = asyncio.get_running_loop().create_task(self._sign_in_check(run))
                 today = datetime.now().astimezone().date()  # the server's local date: on Gulf time UTC is still yesterday until 04:00
@@ -1341,7 +1464,7 @@ class RunManager:
                                    remembered=[] if run.kind in LANES
                                    else [m["text"] for m in self.store.memories(run.identity.id)]),
                     question=run.question, kind=run.kind,  # type: ignore[arg-type]
-                    history=history, internal_url=self.settings.internal_url,
+                    history=history, internal_url=self.settings.internal_url, output=run.output, budget_usd=budget_usd,
                     run_token=run_token(self.settings.session_secret, run.id, run.identity.id, self.settings.run_timeout_s + 120))
                 run.started = time.monotonic()
                 await asyncio.wait_for(agent.run(request, lambda k, p: self.emit(run, k, p), Bridge(self, run),
@@ -1409,7 +1532,7 @@ class RunManager:
         run.ended = True
         with contextlib.suppress(Exception):
             self.store.update_run(run.id, status=status, error_code=code, error_message=message, finished_at=now(),
-                                  stats=json.dumps(run.stats))
+                                  stats=json.dumps({**run.stats, "usage": run.usage} if run.usage else run.stats))
             self._publish(run, "run_failed", {"code": code, "message": message, "status": status,
                                               "evidence_ids": run.evidence_ids,
                                               "details": self.failure_details(run, code, details or {})})
@@ -1423,10 +1546,15 @@ class RunManager:
         if run.started:
             details["Ran for"] = minutes(time.monotonic() - run.started)
         if run.waits:
-            who = {"chatgpt": "ChatGPT", "claude": "Claude"}.get(run.runtime_kind)
-            details[f"Waited for {who or 'Gemini'}"] = (f"{run.waits} time{'s' if run.waits != 1 else ''}, "
-                                                       f"{minutes(run.waited_s)} in all ({'busy' if who else 'both models busy'}"
-                                                       " or rate-limited)")
+            gemini = run.runtime_kind in ("gemini-cli", "code-assist", "replay")
+            details[f"Waited for {'Gemini' if gemini else 'the model'}"] = (
+                f"{run.waits} time{'s' if run.waits != 1 else ''}, {minutes(run.waited_s)} in all "
+                f"({'both models busy' if gemini else 'busy'} or rate-limited)")
+        for provider, used in run.usage.items():
+            cost = f", ${used['cost_usd']:.2f} by its own count" if used.get("cost_usd") else ""
+            details[f"Used of {usage_guard.NAMES.get(provider, provider)}"] = (
+                f"{used['input']:,} tokens read ({used['cached']:,} from its cache), {used['output']:,} written, in "
+                f"{used['steps']} step{'s' if used['steps'] != 1 else ''}{cost}")
         details["Tool calls"] = str(run.tool_calls)
         if run.last_tool:
             details["Last tool call"] = run.last_tool
@@ -1442,10 +1570,11 @@ class RunManager:
         answer = "".join(run.segment).strip()
         if not answer and run.notes:
             answer = run.notes.pop()
-            run.warnings.append("Gemini finished without a separate final answer; its last message is shown.")
+            run.warnings.append(f"{self.who(run)} finished without a separate final answer; its last message is shown.")
         if not answer:
-            await self._fail(run, "empty_answer", "Gemini finished without an answer.",
-                             details={"What Gemini sent back": "no text after its last step, and no earlier message"})
+            who = self.who(run)
+            await self._fail(run, "empty_answer", f"{who} finished without an answer.",
+                             details={f"What {who} sent back": "no text after its last step, and no earlier message"})
             return
         conversation_evidence = {e["id"]: e for e in self.store.evidence(run.conversation_id)}
         cited = [c for c in dict.fromkeys(CITATION.findall(answer))]
@@ -1481,17 +1610,18 @@ class RunManager:
             "evidence": evidence, "uncited_evidence": [e for e in run.evidence_ids if e not in cited],
             "data_mode": data_mode, "data_modes": modes,
             "runtime": {"kind": self.agent(run).kind, "label": self.agent(run).label(), "model": run.session.get("model")
-                        or self.agent(run).model, "session_id": run.session.get("session_id")},
+                        or self.agent(run).model, "session_id": run.session.get("session_id"),
+                        "name": getattr(self.agent(run), "name", "Gemini")},
             "check": {"status": check_status, "summary": check_summary},
             "systems": None if run.choice is None else run.choice.chosen(),
             "steers": [public_steer(s) for s in run.steers if s["kind"] == "note"], "rejected_evidence": run.rejected,
-            "warnings": run.warnings, "stats": run.stats,
+            "warnings": run.warnings, "stats": run.stats, "usage": run.usage,
             "timeline": [{"type": e["type"], "payload": e["payload"]} for e in timeline],
         }
         self.store.save_report(report, self.settings.report_retention_days)
         self.store.update_run(run.id, status="succeeded", answer=answer, report_id=report_id, data_mode=data_mode,
                               check_status=check_status, check_summary=check_summary, finished_at=now(),
-                              stats=json.dumps(run.stats))
+                              stats=json.dumps({**run.stats, "usage": run.usage} if run.usage else run.stats))
         if run.kind == "check" and run.parent_run_id and run.checks:
             parent = self.store.run(run.identity.id, run.parent_run_id)
             if parent:
@@ -1509,4 +1639,4 @@ class RunManager:
         self._publish(run, "run_finished", {"status": "succeeded", "report_id": report_id, "answer": answer,
                                             "data_mode": data_mode, "check_status": check_status,
                                             "check_summary": check_summary, "warnings": run.warnings,
-                                            "evidence_ids": evidence_ids, "stats": run.stats})
+                                            "evidence_ids": evidence_ids, "stats": run.stats, "usage": run.usage})

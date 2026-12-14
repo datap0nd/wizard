@@ -168,6 +168,28 @@ Wizard answers with Gemini unless you choose otherwise. Click the person icon at
 Your company may have switched ChatGPT or Claude off; then they are not shown. Claude Code is shown only on your own
 PC.
 
+Once you are signed in, **the model is also beside the question box**: the button with your model's name. It lists
+every model of the accounts you are signed in to; pick one and your next question uses it.
+
+### Use ChatGPT and Claude sparingly
+
+A long answer uses a lot of a ChatGPT or Claude plan: at every step the model is sent everything it has read so far.
+The same menu beside the question box keeps that in hand:
+
+- **Eco**: your ChatGPT or Claude plans the question and writes the answer; Gemini gathers the data in between, under
+  your Google account. An answer then asks your ChatGPT or Claude twice, instead of once for every step. You need both
+  sign-ins. The steps show the plan and what Gemini found, each under its model's name. The answer is written from what
+  Gemini found and the first rows of each source, so for a question that turns on every row of a large table, switch
+  Eco off.
+- **Usage guard**: Careful, Standard (the usual one), Generous or Off. When an answer has used its share, Wizard stops
+  gathering data and writes the answer from what it has, and says so. When a day's answers have used the day's share,
+  the next one waits until tomorrow (or choose another model, switch on Eco, or change the guard). Gemini is not
+  limited.
+- **What you used**: the menu shows today's use of each plan, and each answer shows the tokens it took.
+- **A monthly Claude budget** (Your account → Usage): for a Claude plan with a monthly allowance, type the dollars you
+  want Wizard to stay within. Claude Code reports what each answer would cost; Wizard adds them up and stops asking
+  Claude when the month's budget is used.
+
 ## Your data and privacy
 
 - Wizard only reads. It changes nothing in the company's systems.

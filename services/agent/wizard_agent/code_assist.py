@@ -40,7 +40,7 @@ import httpx
 
 from . import google_oauth, outbound
 from .prompting import TITLE_PROMPT, clean_title, system_prompt
-from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge
+from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge, model_usage
 from .secret_box import SecretBox
 
 API_BASE = "https://cloudcode-pa.googleapis.com/v1internal"
@@ -327,6 +327,7 @@ def summarize_quota(raw: dict[str, Any], model: str) -> dict[str, Any]:
 
 class CodeAssistRuntime:
     kind: RuntimeKind = "code-assist"
+    name = "Gemini"
     steering = True  # Wizard runs the loop, so a note joins the conversation before the next step
 
     def __init__(self, model: str, secret_box: SecretBox, project: str | None = None, thinking: str = "high",
@@ -661,9 +662,11 @@ class CodeAssistRuntime:
                     # The fallback answered a step the chosen model could not; the next one is the chosen model's again.
                     await run.switch(chosen, contents, emit, f"{chosen} may answer again")
                 reply = await self._step(http, token, run, contents, emit)
+                await self._spent(reply, run.model, emit)
                 tries = [run.model]
                 while reply.empty:
                     reply = await self._again(http, token, run, contents, emit, reply, tries, step, totals, cancelled)
+                    await self._spent(reply, run.model, emit)
                 tools.step_took(time.monotonic() - began)
                 totals["input_tokens"] += int(reply.usage.get("promptTokenCount", 0))
                 totals["output_tokens"] += int(reply.usage.get("candidatesTokenCount", 0))
@@ -692,6 +695,14 @@ class CodeAssistRuntime:
                                                            "response": payload if ok else {"error": payload.get("error")}}})
                 contents.append({"role": "user", "parts": responses})
             raise AgentFailure("too_many_steps", f"Gemini used more than {self.max_steps} steps without finishing.")
+
+    @staticmethod
+    async def _spent(reply: Reply, model: str, emit: Emit) -> None:
+        """What one step read and wrote (Google counts cached input inside the prompt, and thinking beside the answer)."""
+        usage = reply.usage
+        await emit("model_usage", model_usage(
+            "gemini", model, int(usage.get("promptTokenCount") or 0), int(usage.get("cachedContentTokenCount") or 0),
+            int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)))
 
     async def _again(self, http: httpx.AsyncClient, token: str, run: _Models, contents: list[dict[str, Any]], emit: Emit,
                      reply: Reply, tries: list[str], step: int, totals: dict[str, int], cancelled: Any) -> Reply:

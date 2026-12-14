@@ -59,7 +59,7 @@ export function PortalMaps({status, onChange}: {status: PortalStatus; onChange: 
   if (!status.maps) return null;
   return (
     <div className="mt-3 space-y-3 rounded-lg bg-surface px-3 py-3" data-testid="portal-maps">
-      <p className="text-xs text-ink-2">Map a portal: Gemini explores it on its own, in rounds, and writes down its menus, report
+      <p className="text-xs text-ink-2">Map a portal: Wizard explores it on its own, in rounds, and writes down its menus, report
         ids, filters, data requests and shortcuts, so questions go straight to the data. You can keep asking questions meanwhile.</p>
       {status.portals.map(portal => {
         const map = status.maps?.[portal.id];

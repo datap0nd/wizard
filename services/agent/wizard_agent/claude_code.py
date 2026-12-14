@@ -39,7 +39,7 @@ from typing import Any
 
 from .gemini_cli import kill_tree
 from .prompting import system_prompt
-from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge, redact
+from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge, model_usage, redact
 from .stream_json import parse_line
 
 log = logging.getLogger("wizard.claude_code")
@@ -111,6 +111,13 @@ def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _tokens(usage: dict[str, Any]) -> tuple[int, int, int]:
+    """Anthropic's usage as (everything read, the part read from the cache, written)."""
+    cached = int(usage.get("cache_read_input_tokens") or 0)
+    return (int(usage.get("input_tokens") or 0) + cached + int(usage.get("cache_creation_input_tokens") or 0), cached,
+            int(usage.get("output_tokens") or 0))
+
+
 def said(event: dict[str, Any]) -> str:
     """The words of a failed result: Claude Code puts them in `result` or `errors`."""
     errors = event.get("errors")
@@ -138,6 +145,7 @@ def classify(text: str, status: int | None) -> tuple[str, str]:
 
 class ClaudeCodeRuntime:
     kind: RuntimeKind = "claude-code"
+    name = "Claude"
     steering = False  # the question goes in once over stdin: a note stops the run and asks again
 
     def __init__(self, config: ClaudeCodeConfig):
@@ -220,36 +228,69 @@ class ClaudeCodeRuntime:
         return {"ready": True, "reason": None}
 
     # Run ---------------------------------------------------------------------------------------------------------------
-    def command(self, cli: str, workdir: Path) -> list[str]:
+    def command(self, cli: str, workdir: Path, *, bare: bool = False, effort: str | None = None,
+                budget_usd: float | None = None) -> list[str]:
+        """`bare`: a step with no tools at all (an Eco run's plan or answer): no MCP server is loaded either."""
         cmd = [cli, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                "--system-prompt-file", str(workdir / "wizard-system.md"),
-               "--tools", "", "--mcp-config", str(workdir / "wizard-mcp.json"), "--strict-mcp-config",
-               "--allowedTools", f"mcp__{SERVER}", "--permission-mode", "dontAsk", "--setting-sources", "",
-               "--disable-slash-commands", "--no-session-persistence", "--effort", self.effort]
+               "--tools", "", "--mcp-config", str(workdir / "wizard-mcp.json"), "--strict-mcp-config"]
+        if not bare:
+            cmd += ["--allowedTools", f"mcp__{SERVER}"]
+        cmd += ["--permission-mode", "dontAsk", "--setting-sources", "",
+                "--disable-slash-commands", "--no-session-persistence", "--effort", effort or self.effort]
+        if budget_usd:  # the person's own monthly budget: Claude Code stops the run itself when what is left is spent
+            cmd += ["--max-budget-usd", f"{max(0.01, budget_usd):.2f}"]
         if self.model != DEFAULT:
             cmd += ["--model", self.model]
         return cmd
 
-    def prepare(self, workdir: Path) -> None:
+    def prepare(self, workdir: Path, instructions: str | None = None, bare: bool = False) -> None:
         workdir.mkdir(parents=True, exist_ok=True)
-        (workdir / "wizard-system.md").write_text(system_prompt() + IDENTITY_NOTE, encoding="utf-8")
+        (workdir / "wizard-system.md").write_text(instructions or system_prompt() + IDENTITY_NOTE, encoding="utf-8")
         # The run token is not written here: Claude Code fills ${...} from its own environment when it starts the server.
         server = {"command": self.config.python, "args": [*self.config.shim_command, "--scope", "all"],
                   "env": {"WIZARD_RUN_TOKEN": "${WIZARD_RUN_TOKEN}", "WIZARD_INTERNAL_URL": "${WIZARD_INTERNAL_URL}"}}
-        (workdir / "wizard-mcp.json").write_text(json.dumps({"mcpServers": {SERVER: server}}, indent=2), encoding="utf-8")
+        servers = {} if bare else {SERVER: server}
+        (workdir / "wizard-mcp.json").write_text(json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8")
 
     async def run(self, request: AgentRequest, emit: Emit, tools: ToolBridge, cancelled: Any) -> None:
+        await self._exec(request, emit, cancelled, prompt=request.prompt)
+
+    async def think(self, request: AgentRequest, instructions: str, text: str, emit: Emit, cancelled: Any, *,
+                    part: str, effort: str | None = None, stream: bool = True) -> str:
+        """One answer without tools from the person's own Claude Code: the plan or the final answer of an Eco run. The
+        program starts with no tool and no MCP server at all."""
+        words: list[str] = []
+
+        async def collect(kind: str, payload: dict[str, Any]) -> None:
+            if kind == "text_delta":
+                words.append(str(payload.get("text") or ""))
+                if not stream:
+                    return
+            if kind not in ("agent_session", "agent_stats"):  # the run's own session and totals are the gathering model's
+                await emit(kind, payload)
+
+        await self._exec(request, collect, cancelled, prompt=text, instructions=instructions, bare=True, effort=effort)
+        written = "".join(words).strip()
+        if not written:
+            raise AgentFailure("empty_answer", f"Claude sent back nothing for the {part}.", {"Model": self.model})
+        return written
+
+    async def _exec(self, request: AgentRequest, emit: Emit, cancelled: Any, *, prompt: str,
+                    instructions: str | None = None, bare: bool = False, effort: str | None = None) -> None:
         cli = self.cli()
         if not cli:
             raise AgentFailure("runtime_unavailable", "Claude Code is not installed on this PC.")
         workdir = request.user_home / "runs" / request.run_id
-        await asyncio.to_thread(self.prepare, workdir)
+        await asyncio.to_thread(self.prepare, workdir, instructions, bare)
         env = self._env()
-        env["WIZARD_RUN_TOKEN"] = request.run_token
-        env["WIZARD_INTERNAL_URL"] = request.internal_url
+        if not bare:
+            env["WIZARD_RUN_TOKEN"] = request.run_token
+            env["WIZARD_INTERNAL_URL"] = request.internal_url
         flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+        command = self.command(cli, workdir, bare=bare, effort=effort, budget_usd=request.budget_usd)
         try:
-            proc = subprocess.Popen(self.command(cli, workdir), cwd=workdir, env=env, stdin=subprocess.PIPE,
+            proc = subprocess.Popen(command, cwd=workdir, env=env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags,
                                     start_new_session=sys.platform != "win32")
         except OSError as error:
@@ -274,12 +315,12 @@ class ClaudeCodeRuntime:
             threading.Thread(target=pump, args=(stream, tag), daemon=True).start()
         try:
             assert proc.stdin is not None
-            proc.stdin.write((request.prompt + "\n").encode("utf-8"))
+            proc.stdin.write((prompt + "\n").encode("utf-8"))
             proc.stdin.close()
         except OSError:
             pass
 
-        seen = _Seen()
+        seen = _Seen(bare=bare)
         deadline = time.monotonic() + self.config.timeout_s
         open_streams = 2
         try:
@@ -305,7 +346,7 @@ class ClaudeCodeRuntime:
         except AgentFailure as failure:
             if proc.poll() is None:
                 kill_tree(proc.pid)
-            if failure.code != "cancelled":
+            if failure.code not in ("cancelled", "usage_guard"):
                 await emit("diagnostic", self._diagnostic(request, cli, proc.returncode, started, failure.code, seen,
                                                           stderr_tail, stdout_other))
             raise
@@ -314,23 +355,45 @@ class ClaudeCodeRuntime:
                 kill_tree(proc.pid)
             await asyncio.to_thread(self._tidy, workdir)
         result = seen.result
+        usage = _dict((result or {}).get("usage"))
+        if result:  # what the stream's own messages did not show (a Claude Code without partial messages), and the cost
+            cost = result.get("total_cost_usd")
+            total = _tokens(usage)
+            await emit("model_usage", model_usage(
+                "claude-code", seen.model or self.model, total[0] - seen.spent[0], max(0, total[1] - seen.spent[1]),
+                total[2] - seen.spent[2], cost_usd=round(float(cost), 6) if isinstance(cost, int | float) else None))
         ok = bool(result and result.get("subtype") == "success" and not result.get("is_error"))
+        # Claude Code's own stop at --max-budget-usd (seen from 2.1: subtype error_max_budget_usd, budget_exhausted).
+        spent_out = bool(result and ("budget" in str(result.get("subtype") or "")
+                                     or result.get("terminal_reason") == "budget_exhausted"))
+        if spent_out and result and result.get("stop_reason") == "end_turn":
+            # The budget ran out on the request that wrote the answer: the answer is whole, and the person is told.
+            ok = True
+            await emit("warning", {"message": "This answer used up what was left of the monthly Claude budget you set "
+                                              f"(about ${request.budget_usd or 0:.2f})."})
         code, message = "ok", ""
         if not ok:
             status = result.get("api_error_status") if result else None
             words = said(result) if result else " ".join(list(stdout_other)[-5:] + list(stderr_tail)[-20:])
             code, message = classify(redact(words, request.run_token), status if isinstance(status, int) else None)
+            if spent_out:
+                code, message = "usage_guard", ("This answer reached what is left of the monthly Claude budget you set "
+                                                f"(about ${request.budget_usd or 0:.2f}) before it was written. Raise it "
+                                                "in the model menu beside the question box, or choose another model.")
         if self.config.diagnostics or not ok:
             await emit("diagnostic", self._diagnostic(request, cli, proc.returncode, started, code, seen, stderr_tail,
                                                       stdout_other))
         if not ok:
             raise AgentFailure(code, message)
-        usage = _dict((result or {}).get("usage"))
-        await emit("agent_stats", {"stats": {"tool_calls": seen.calls, "input_tokens": int(usage.get("input_tokens") or 0)
-                                             + int(usage.get("cache_read_input_tokens") or 0)
-                                             + int(usage.get("cache_creation_input_tokens") or 0),
+        await emit("agent_stats", {"stats": {"tool_calls": seen.calls, "input_tokens": _tokens(usage)[0],
                                              "output_tokens": int(usage.get("output_tokens") or 0)},
                                    "exit_code": proc.returncode})
+
+    async def _spent(self, usage: dict[str, Any], seen: _Seen, emit: Emit) -> None:
+        """One request Claude Code made to Anthropic, as its stream reported it."""
+        step = _tokens(usage)
+        seen.spent = [seen.spent[i] + step[i] for i in range(3)]
+        await emit("model_usage", model_usage("claude-code", seen.model or self.model, *step))
 
     async def _event(self, event: dict[str, Any], seen: _Seen, emit: Emit) -> None:
         """One line of Claude Code's stream. Wizard's own record of each tool call (made when the MCP server calls back)
@@ -339,7 +402,7 @@ class ClaudeCodeRuntime:
         if kind == "system" and subtype == "init":
             servers = _list(event.get("mcp_servers"))
             ours = next((s for s in servers if isinstance(s, dict) and s.get("name") == SERVER), None)
-            if not ours or ours.get("status") != "connected":
+            if not seen.bare and (not ours or ours.get("status") != "connected"):
                 raise AgentFailure("runtime_unavailable", "Claude Code could not start Wizard's tools "
                                    f"({(ours or {}).get('status') or 'the server did not load'}). Ask again; if it "
                                    "keeps happening, your organisation's Claude Code settings may not allow them.")
@@ -363,7 +426,11 @@ class ClaudeCodeRuntime:
                                       "round": int(event.get("attempt") or 1)})
         elif kind == "rate_limit_event":
             info = _dict(event.get("rate_limit_info"))
-            if info.get("status") == "allowed_warning" and not seen.warned:
+            if info.get("isUsingOverage") and not seen.overage:
+                seen.overage = True
+                await emit("warning", {"message": "Your Claude plan's included usage is used up: Claude Code says this "
+                                                  "answer is running on extra usage, which is billed."})
+            elif info.get("status") == "allowed_warning" and not seen.warned:
                 seen.warned = True
                 await emit("warning", {"message": "Your Claude plan's usage limit is close."})
         elif kind == "stream_event":
@@ -372,6 +439,14 @@ class ClaudeCodeRuntime:
             if inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta" and delta.get("text"):
                 seen.streamed = True
                 await emit("text_delta", {"text": delta["text"], "delta": True})
+            # Each request's tokens: what it read when it starts, what it wrote when it ends.
+            elif inner.get("type") == "message_start":
+                seen.request = dict(_dict(_dict(inner.get("message")).get("usage")))
+            elif inner.get("type") == "message_delta" and seen.request is not None:
+                seen.request.update({k: v for k, v in _dict(inner.get("usage")).items() if isinstance(v, int)})
+            elif inner.get("type") == "message_stop" and seen.request is not None:
+                usage, seen.request = seen.request, None
+                await self._spent(usage, seen, emit)
         elif kind == "assistant":
             message = _dict(event.get("message"))
             if event.get("error") in FATAL:
@@ -427,3 +502,7 @@ class _Seen:
     calls: int = 0
     streamed: bool = False
     warned: bool = False
+    overage: bool = False
+    bare: bool = False  # a step with no tools: Wizard's MCP server is not loaded
+    request: dict[str, Any] | None = None  # the usage of the request being streamed
+    spent: list[int] = field(default_factory=lambda: [0, 0, 0])  # input, cached, output tokens reported so far

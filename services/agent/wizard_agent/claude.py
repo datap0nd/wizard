@@ -23,7 +23,7 @@ from typing import Any
 
 from . import outbound
 from .prompting import TITLE_PROMPT, clean_title, system_prompt
-from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge
+from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge, model_usage
 from .secret_box import SecretBox
 
 API_BASE = "https://api.anthropic.com"
@@ -78,6 +78,7 @@ def retry_delay(hint: float | None, attempt: int) -> float:
 
 class ClaudeRuntime:
     kind: RuntimeKind = "claude"
+    name = "Claude"
     steering = True  # Wizard runs the loop, so a note joins the conversation before the next step
 
     def __init__(self, model: str, secret_box: SecretBox, thinking: str = "high", api_base: str = API_BASE,
@@ -214,21 +215,29 @@ class ClaudeRuntime:
         retries; a tool input the SDK cannot read at all is asked for again."""
         import anthropic
         waits = bad_json = 0
+        # Declared but not callable once the answer is due: earlier calls stay valid, no new one is made. A step with no
+        # tools at all (an Eco run's plan or answer) declares none.
+        with_tools = {"tools": state.tools, "tool_choice": {"type": "none" if state.final else "auto"}} if state.tools else {}
         while True:
             try:
                 async with client.beta.messages.stream(
-                        model=self.model, max_tokens=MAX_TOKENS, system=system_prompt() + IDENTITY_NOTE,
-                        messages=state.messages, tools=state.tools,
-                        # Declared but not callable once the answer is due: earlier calls stay valid, no new one is made.
-                        tool_choice={"type": "none" if state.final else "auto"},
-                        thinking={"type": "adaptive"}, output_config={"effort": self.effort},
+                        model=self.model, max_tokens=MAX_TOKENS, system=state.system or system_prompt() + IDENTITY_NOTE,
+                        messages=state.messages, **with_tools,
+                        thinking={"type": "adaptive"}, output_config={"effort": state.effort or self.effort},
                         cache_control={"type": "ephemeral"},  # each step re-reads the conversation so far from the cache
                         # A request the safety classifiers decline is retried by Anthropic on the model it recommends.
                         betas=[FALLBACK_BETA], fallbacks="default", **extra) as stream:
                     async for event in stream:
-                        if event.type == "text" and event.text:
+                        if event.type == "text" and event.text and state.stream:
                             await emit("text_delta", {"text": event.text, "delta": True})
-                    return await stream.get_final_message()
+                    message = await stream.get_final_message()
+                    usage = message.usage
+                    cached = int(usage.cache_read_input_tokens or 0)
+                    await emit("model_usage", model_usage(
+                        "claude", str(message.model or self.model),
+                        int(usage.input_tokens or 0) + cached + int(usage.cache_creation_input_tokens or 0), cached,
+                        int(usage.output_tokens or 0)))
+                    return message
             except ValueError as error:  # a tool input that is not JSON at all: nothing to answer, so ask again
                 bad_json += 1
                 log.warning("run %s: Claude wrote a tool input that could not be read (%s)", state.request.run_id, error)
@@ -248,6 +257,32 @@ class ClaudeRuntime:
                                           "round": waits + 1})
                 await sleep(delay)
                 waits += 1
+
+    async def think(self, request: AgentRequest, instructions: str, text: str, emit: Emit, cancelled: Any, *,
+                    part: str, effort: str | None = None, stream: bool = True) -> str:
+        """One answer without tools, under the person's own API key: the plan or the final answer of an Eco run."""
+        import anthropic
+        client, extra = await self._client(request.user_home)
+        state = _Run(request, [{"role": "user", "content": [{"type": "text", "text": text}]}], [], system=instructions,
+                     effort=effort, stream=stream)
+        try:
+            async with client:
+                message = await self._turn(client, extra, state, emit)
+        except anthropic.APIConnectionError as error:
+            raise self._network(error) from None
+        except anthropic.APIStatusError as error:
+            raise self._failure(error) from None
+        if message.stop_reason == "refusal":
+            raise AgentFailure("model_refused", f"Claude declined to write the {part}. Anthropic's safety checks stopped "
+                                                "it; rephrase the question or choose another model.",
+                               {"Stop reason": "refusal", "Model": str(message.model or self.model)})
+        words = "".join(block.text for block in message.content if block.type == "text").strip()
+        if not words:
+            raise AgentFailure("empty_answer", f"Claude sent back nothing for the {part}.",
+                               {"Stop reason": str(message.stop_reason), "Model": str(message.model or self.model)})
+        if message.stop_reason == "max_tokens" and stream:
+            await emit("warning", {"message": "Claude's answer reached its length limit and stops there."})
+        return words
 
     async def _run(self, client: Any, extra: dict[str, Any], request: AgentRequest, emit: Emit, tools: ToolBridge,
                    cancelled: Any) -> None:
@@ -351,6 +386,9 @@ class _Run:
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]]
     final: bool = False  # the answer is due: the steps from now on may not call tools
+    system: str | None = None  # in place of Wizard's system prompt (an Eco run's plan)
+    effort: str | None = None
+    stream: bool = True  # the words reach the page as they are written
 
     def note(self, notes: list[str], new_turn: bool = False) -> None:
         """The person's notes, in the turn Claude reads next: after the tool results of the last user turn, or as a turn

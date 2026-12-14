@@ -3,7 +3,49 @@
 The single running record the plan asks for: what is implemented, actual test output, operating mode and open
 decisions. Update it with every change that alters behaviour.
 
-## 2026-12-11 (latest) — Claude through the person's own Claude Code; ChatGPT's models from the account
+## 2026-12-14 (latest) — The model beside the question box; Eco; a usage guard
+
+The owner: "I dont have a model picker next to the chat box. I want to choose my model ... the 'gemini is deciding
+what to pick' message and stuff is hardcoded to gemini ... there should be a sort of a safeguard against using a lot
+of tokens ... Is it possible to have an Eco mode, where we use gemini for executing, and chatgpt or claude to do the
+initial plan and the reasoning" ([decision](decisions/2026-12-14-model-picker-eco-and-usage-guard.md)).
+
+- **Model menu in the composer** (`apps/web/src/components/ModelPicker.tsx`): the models of every sign-in the person
+  has; a provider they are not signed in to opens Your account; Eco; the usage guard; what today used. Your account
+  has a **Usage** section with the same choices and a monthly Claude budget.
+- **The page names the model that is working**: runtimes carry `name`; `run_started` carries `name` and `eco`; the
+  stage, steps, run card and failure messages use it. The run card shows who answered and the tokens used. Words that
+  used "Gemini" for the app now say Wizard.
+- **Usage is counted**: every runtime emits `model_usage` per model step (input, cached, output; Claude Code adds its
+  own cost for the run). New table `model_usage` (person, day, provider); a run's totals are on `run_finished`, in the
+  stored run and in a failure's details.
+- **Usage guard** (`wizard_api/usage.py`), for ChatGPT, Claude Code and Claude API only: weighted units (cached input
+  0.1, output 5); per answer the tool gate refuses more gathering at the budget (`usage_budget_reached`) and the answer
+  is written, with a stop (`usage_guard`) at the first step after twice the budget; per day the next run does not
+  start (`usage_guard` also stops task rounds and the prompt queue); per month a dollar budget for Claude Code, passed
+  on as `--max-budget-usd`. Levels Careful 400k/3M, Standard 1M/8M (default), Generous 3M/30M, Off.
+  `WIZARD_USAGE_GUARD` (developer Settings) sets the company default. ChatGPT's plan windows (response headers) and
+  Claude Code's extra-usage notice are shown.
+- **Eco** (`wizard_agent/eco.py`, runtime kind `eco`): the chosen ChatGPT or Claude model writes a plan (no tools,
+  200 words) and the final answer (no tools; the request, the plan, Gemini's findings and a digest of the evidence of
+  at most 60,000 characters); Gemini runs the ordinary loop in between. New `think()` on the three runtimes; Claude
+  Code starts with no MCP server for it. Only questions take the three parts. Both sign-ins are required; a missing
+  one fails the run. If the lead cannot write once the data is gathered, Gemini's findings are shown with a warning.
+- **API**: `PUT /api/v1/account/models` takes `provider`/`model`, `eco`, `guard`, `claude_month_usd`, each optional;
+  the models status carries `eco` and `usage`; bootstrap `runtime.name`. Events `model_usage`, `model_turn`,
+  `eco_answer_failed`; `note` may carry `role` and `by`.
+- **Fixed on the way**: the question box kept the height of a long hint after a run ended.
+- **Measured** (why usage blows up): each step resends about 3,500 tokens of instructions, about 20,000 tokens of
+  tool declarations and the whole conversation with every result (one result: up to 400,000 bytes); up to 150 tool
+  calls a run.
+- **Tests**: `tests/unit/test_usage_guard.py` (10), `tests/unit/test_eco.py` (20), additions to the ChatGPT, Claude
+  API and Claude Code unit tests, `tests/integration/test_eco_and_usage.py` (8), a real-Claude-Code test of the
+  tool-less step and the budget (`claude_code` layer), `ModelPicker.test.tsx` (9), `eco.test.tsx` (6).
+- **Not verified live**: no Eco run and no usage count under a real ChatGPT or Claude sign-in (none in the build
+  environment); ChatGPT's plan-window header names come from the Codex source; the weighted unit follows list-price
+  ratios, not a plan's own metering.
+
+## 2026-12-11 — Claude through the person's own Claude Code; ChatGPT's models from the account
 
 After the first live trial (ChatGPT signed in; the Claude Console sign-in was refused; the company has a Claude
 Enterprise plan and no API usage; ChatGPT showed a built-in model list instead of the account's)

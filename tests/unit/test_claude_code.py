@@ -4,6 +4,7 @@ tests/integration/test_claude_code_real.py."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import sys
 import time
@@ -153,3 +154,119 @@ def test_a_pc_without_claude_code_says_so(tmp_path, monkeypatch):
     assert runtime.status(fresh=True)["installed"] is False
     ready = asyncio.run(runtime.readiness(tmp_path, "o@corp.test"))
     assert ready["ready"] is False and ready["code"] == "runtime_unavailable" and "not installed" in ready["reason"]
+
+
+# What each request used (the usage guard), the person's own monthly budget, and the tool-less steps of an Eco run ---------
+def test_a_step_without_tools_starts_claude_code_with_no_tool_and_no_mcp_server(tmp_path):
+    runtime, request, seen = make(tmp_path, {"answer": "Read NERP first."})
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    text = asyncio.run(runtime.think(request, "You plan.", "The request and the tools.", emit, lambda: False,
+                                     part="plan", effort="medium", stream=False))
+    assert text == "Read NERP first."
+    told = json.loads(seen.read_text())
+    args = told["args"]
+    assert args[args.index("--tools") + 1] == "" and "--strict-mcp-config" in args and "--allowedTools" not in args
+    assert args[args.index("--effort") + 1] == "medium" and args[args.index("--permission-mode") + 1] == "dontAsk"
+    assert told["system"] == "You plan." and told["stdin"] == "The request and the tools.\n"
+    assert not [k for k in told["env"] if k.startswith("WIZARD_RUN") or k == "WIZARD_INTERNAL_URL"], "no way back into Wizard"
+    kinds = [kind for kind, _ in events]
+    assert "text_delta" not in kinds and "agent_session" not in kinds and "agent_stats" not in kinds
+    assert "model_usage" in kinds
+
+    events.clear()
+    written = asyncio.run(runtime.think(request, "You write.", "Findings.", emit, lambda: False, part="answer"))
+    assert written == "Read NERP first." and "".join(p["text"] for k, p in events if k == "text_delta") == written
+    runtime.prepare(tmp_path / "w", "You plan.", bare=True)
+    assert json.loads((tmp_path / "w" / "wizard-mcp.json").read_text()) == {"mcpServers": {}}
+    assert (tmp_path / "w" / "wizard-system.md").read_text() == "You plan."
+
+
+def test_nothing_written_for_a_step_is_a_failure(tmp_path):
+    runtime, request, _ = make(tmp_path, {"answer": ""})
+    with pytest.raises(AgentFailure) as failure:
+        asyncio.run(runtime.think(request, "You plan.", "The request.", _quiet, lambda: False, part="plan"))
+    assert failure.value.code == "empty_answer" and "for the plan" in failure.value.message
+
+
+async def _quiet(kind, payload):
+    return None
+
+
+def used(events: list[tuple[str, dict]]) -> list[dict]:
+    return [payload for kind, payload in events if kind == "model_usage"]
+
+
+def test_each_request_claude_code_makes_is_counted_and_the_run_adds_its_own_cost(tmp_path):
+    requests = [{"input_tokens": 2_000, "cache_read_input_tokens": 20_000, "cache_creation_input_tokens": 1_000, "output_tokens": 150},
+                {"input_tokens": 3_000, "cache_read_input_tokens": 23_000, "output_tokens": 400}]
+    total = {"input_tokens": 5_000, "cache_read_input_tokens": 43_000, "cache_creation_input_tokens": 1_000, "output_tokens": 550}
+    runtime, request, _ = make(tmp_path, {"mode": "bare", "answer": "Egypt led.", "requests": requests,
+                                          "result": {"usage": total, "total_cost_usd": 0.4321}})
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    asyncio.run(runtime.think(request, "You write.", "Findings.", emit, lambda: False, part="answer"))
+    assert used(events) == [
+        {"provider": "claude-code", "model": "claude-opus-5-5", "input": 23_000, "cached": 20_000, "output": 150},
+        {"provider": "claude-code", "model": "claude-opus-5-5", "input": 26_000, "cached": 23_000, "output": 400},
+        # The end of the run: nothing the stream had not shown, and what Claude Code says the run cost at list prices.
+        {"provider": "claude-code", "model": "claude-opus-5-5", "input": 0, "cached": 0, "output": 0, "cost_usd": 0.4321}]
+
+
+def test_a_claude_code_that_streams_no_usage_is_counted_from_its_result(tmp_path):
+    runtime, request, _ = make(tmp_path, {"answer": "Egypt led.", "result": {"total_cost_usd": 0.02}})
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    asyncio.run(runtime.think(request, "You write.", "Findings.", emit, lambda: False, part="answer"))
+    assert used(events) == [{"provider": "claude-code", "model": "claude-opus-5-5", "input": 150, "cached": 50, "output": 20,
+                             "cost_usd": 0.02}]
+
+
+def test_the_persons_monthly_budget_is_claude_codes_own_limit_for_the_run(tmp_path):
+    runtime, request, seen = make(tmp_path, {"answer": "Egypt led."})
+    assert "--max-budget-usd" not in runtime.command("claude", tmp_path)
+    args = runtime.command("claude", tmp_path, budget_usd=14.756)
+    assert args[args.index("--max-budget-usd") + 1] == "14.76"
+    assert runtime.command("claude", tmp_path, budget_usd=0.001)[-1] == "0.01", "never a budget of nothing"
+    asyncio.run(runtime.think(dataclasses.replace(request, budget_usd=3.5), "s", "t", _quiet, lambda: False, part="answer"))
+    told = json.loads(seen.read_text())["args"]
+    assert told[told.index("--max-budget-usd") + 1] == "3.50"
+
+
+def test_a_budget_that_runs_out_stops_the_run_unless_the_answer_was_already_whole(tmp_path):
+    out = {"subtype": "error_max_budget_usd", "is_error": True, "terminal_reason": "budget_exhausted", "result": None,
+           "errors": ["Reached maximum budget ($3.50)"], "total_cost_usd": 3.61}
+    runtime, request, _ = make(tmp_path, {"answer": "Egypt led.", "result": out})
+    request = dataclasses.replace(request, budget_usd=3.5)
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    with pytest.raises(AgentFailure) as failure:  # stopped between two requests: there is no answer
+        asyncio.run(runtime.think(request, "s", "t", emit, lambda: False, part="answer"))
+    assert failure.value.code == "usage_guard" and "$3.50" in failure.value.message
+    assert used(events)[-1]["cost_usd"] == 3.61, "what it cost is counted all the same"
+
+    runtime, _, _ = make(tmp_path, {"answer": "Egypt led.", "result": {**out, "stop_reason": "end_turn"}})
+    events.clear()
+    text = asyncio.run(runtime.think(request, "s", "t", emit, lambda: False, part="answer"))
+    assert text == "Egypt led.", "the budget ran out on the request that wrote the answer: the answer is kept"
+    assert ("warning", {"message": "This answer used up what was left of the monthly Claude budget you set (about $3.50)."}) in events
+
+
+def test_extra_usage_is_said_once(tmp_path):
+    runtime, _, _ = make(tmp_path, {})
+    over = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": True}}
+    emitted = asyncio.run(_events(runtime, over, over))
+    assert emitted == [("warning", {"message": "Your Claude plan's included usage is used up: Claude Code says this answer "
+                                               "is running on extra usage, which is billed."})]

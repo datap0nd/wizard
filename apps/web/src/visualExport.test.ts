@@ -80,8 +80,8 @@ describe('copying a visual', () => {
   });
 
   it('says where the values came from and their data label', () => {
-    expect(sourceLine(growth, 'SYNTHETIC')).toBe('Prepared by Gemini in Wizard from E1 · SYNTHETIC test data, not corporate figures · Units, not value.');
-    expect(sourceLine({...spend, evidence_ids: []}, 'LIVE')).toBe('Prepared by Gemini in Wizard; no cited evidence · Live');
+    expect(sourceLine(growth, 'SYNTHETIC')).toBe('Prepared by Wizard from E1 · SYNTHETIC test data, not corporate figures · Units, not value.');
+    expect(sourceLine({...spend, evidence_ids: []}, 'LIVE')).toBe('Prepared by Wizard; no cited evidence · Live');
     expect(fileName({...spend, title: 'Q3: spend / market?'}, 'pptx')).toBe('Q3 spend market.pptx');
   });
 
@@ -133,7 +133,7 @@ describe('downloading a visual', () => {
     expect(chart).toContain('Saudi Arabia');
     const slide = await zip.file('ppt/slides/slide1.xml')!.async('string');
     expect(slide).toContain('Q3 spend by market');
-    expect(slide).toContain('Prepared by Gemini in Wizard from E1 · Live');
+    expect(slide).toContain('Prepared by Wizard from E1 · Live');
   });
 
   it('makes a heatmap slide a native table with its shading', async () => {
@@ -199,7 +199,7 @@ describe('the Korean report style', () => {
     expect(sheet).toMatch(/<c r="B3"[^>]*><is><t[^>]*>Sell-out against plan/);
     expect(sheet).toMatch(/<c r="D8" s="\d+"><v>1200<\/v><\/c>/);
     expect(sheet).toMatch(/<c r="F8" s="\d+"><v>0.125<\/v><\/c>/);
-    expect(sheet).toContain('Prepared by Gemini in Wizard from E1');
+    expect(sheet).toContain('Prepared by Wizard from E1');
     expect(sheet).toContain('xSplit="3" ySplit="7"');
     const styles = await zip.file('xl/styles.xml')!.async('string');
     expect(styles).toContain('Malgun Gothic');

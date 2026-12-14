@@ -2,6 +2,7 @@ import {createContext, useContext, useEffect, useMemo, useRef, useState} from 'r
 import {CheckCircle2, ChevronDown, Hourglass, KeyRound, Loader2, LogIn, MessageSquareText, Sparkles, Trophy, X, XCircle} from 'lucide-react';
 import {spoken} from '@/format';
 import {cn} from '@/lib/utils';
+import {useModelName, workingWords} from '@/models';
 import {standing, useSignIn, type PortalStanding} from '@/portalSignIn';
 import {badges, detailOf, stageModel, verbOf, WIZARD, type ModuleStats, type StageModel} from '@/stage';
 import {toolAnimation, wizardAnimation, wizardCaption} from '@/wizard';
@@ -282,6 +283,7 @@ function Stage({run, model, onEvidence, finale}: {run: RunView; model: StageMode
   const [ref, width] = useWidth();
   const reduced = useReducedMotion();
   const [selected, setSelected] = useState<string | null>(null);
+  const who = useModelName(run);
   const running = run.status === 'running' || run.status === 'queued';
   const l = useMemo(() => layout(width, model.modules.length), [width, model.modules.length]);
   const {lit, recent} = useLit(model, running);
@@ -405,7 +407,7 @@ function Stage({run, model, onEvidence, finale}: {run: RunView; model: StageMode
             </p>
           ) : (
             <p className="flex items-center gap-2 text-[13px] text-ink-2">
-              <Sparkles className="size-4 text-accent" />{run.streamText ? 'Writing the answer' : 'Gemini is deciding the next step'}<span className="stage-dots" aria-hidden="true" />
+              <Sparkles className="size-4 text-accent" /><span data-testid="stage-thinking">{workingWords(run, who)}</span><span className="stage-dots" aria-hidden="true" />
             </p>
           )}
           {note && <p className="mt-1.5 flex gap-1.5 border-t border-line pt-1.5 text-[12.5px] italic text-ink-2" data-testid="stage-note">
