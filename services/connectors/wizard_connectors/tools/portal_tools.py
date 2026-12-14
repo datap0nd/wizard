@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .. import failures, mapping_health, portal_map, portals
+from .. import execution, failures, mapping_health, portal_map, portal_readiness, portals, validation
 from ..mapping_health import (
     AHEAD,
     BLOCKED_READ,
@@ -113,6 +113,10 @@ class RunArgs(Args):
     params: list[Param] = Field(default_factory=list, max_length=60, description="Values for the script's parameters (P.name / {{name}}).")
     title: str | None = Field(default=None, max_length=160, description="What this reads, in business words, e.g. 'GSCM weekly sell-out by market, W40'. Names the evidence.")
     max_rows: int = Field(default=200, ge=1, le=500, description="Rows of each table returned to you (all rows are counted).")
+    intent: Literal["data", "metadata"] = Field(default="data", description=(
+        "What this call is for. data (the default): business rows; a call that read only a menu, prompts, a definition "
+        "or a page's outline then ends METADATA_ONLY, not SUCCESS. metadata: you are inspecting (a menu, a report's "
+        "prompts, its filter values, a screen); what you inspect is the result, and it is never counted as the data."))
 
 
 class GuideArgs(Args):
@@ -312,7 +316,9 @@ def guide(ctx: ToolContext, args: GuideArgs) -> dict[str, Any]:
                                            if ctx.services.portal_maps is not None else [])
               if isinstance(s, dict) and s.get("name")}
     saved = [{"name": s["name"], "description": s["description"], "params": s.get("params", []),
-              "last_ok": s.get("last_ok"), **_script_standing(s, shared.get(str(s["name"])))}
+              "last_ok": s.get("last_ok"), **_script_standing(s, shared.get(str(s["name"]))),
+              **({"consecutive_failures": s["consecutive_failures"], "failure_category": s.get("failure_category"),
+                  "last_failure": (s.get("last_failure") or {}).get("at")} if s.get("consecutive_failures") else {})}
              for s in _saved(ctx) if s.get("system") == portal.id]
     mine = {s["name"] for s in saved}
     saved += [{"name": s["name"], "description": s.get("description"), "params": s.get("params", []), "from": "map",
@@ -342,6 +348,10 @@ def guide(ctx: ToolContext, args: GuideArgs) -> dict[str, Any]:
                                      "reads it. A report listed with a script or proven: in a question, read it that way "
                                      "(portal_map(report=...) has the script's params and the request), never by clicking "
                                      "through its screens. Add what you learn with portal_map_save."}
+    if portal.id in portal_readiness.PLATFORM:
+        reporting = browser.readiness_state(portal.id)
+        if reporting["state"] != portal_readiness.UNKNOWN:
+            data["reporting_application"] = {"state": reporting["state"], "said": reporting["said"]}
     if portal.parts:
         data["applications"] = [{"part": part.id, "name": part.label, "address": part.url} for part in portal.parts]
         data["start_page_note"] = ("This portal is several applications, each at its own address: goto one by its full "
@@ -540,55 +550,60 @@ def _approach(args: RunArgs, steps: list[dict[str, Any]]) -> str:
     return "own steps: " + ", ".join(actions[:5]) + (f" ({route})" if route else "")
 
 
-def _reply_problem(value: Any) -> tuple[str, str] | None:
-    """A portal's own refusal inside a reply that arrived: (failure kind, what it said), or None for a clean reply."""
-    if not isinstance(value, dict):
-        return None
-    status = value.get("status")
-    found = value.get("parameters")
-    parameters: dict[str, Any] = found if isinstance(found, dict) else {}
-    code = value.get("error_code", parameters.get("ErrorCode"))
-    message = str(value.get("error_msg") or parameters.get("ErrorMsg") or "")[:300]
-    try:
-        refused = code is not None and int(code) < 0
-    except (TypeError, ValueError):
-        refused = False
-    if isinstance(status, int) and status in (401, 403):
-        return (failures.AUTHENTICATION if status == 401 else failures.AUTHORIZATION), f"the portal answered {status}"
-    if isinstance(status, int) and status >= 400:
-        return failures.kind_of("portal_error", f"{status} {message}"), f"the portal answered {status} {message}".strip()
-    if refused:
-        return failures.kind_of("portal_error", message), f"the portal refused the request: {code} {message}".strip()
-    return None
+def _reply_problem(value: Any) -> validation.Finding | None:
+    """A reply that is not data although it arrived (validation.py): a portal's own refusal, a sign-in page or a
+    sign-in refusal with status 200, an error envelope, an HTML error page. None for anything else."""
+    found = validation.inspect(value)
+    return found if found is not None and found.what == validation.ERROR else None
 
 
-def _retrieval(result: dict[str, Any], tables: list[tuple[list[str], int]], values: int, problems: list[tuple[str, str]],
-               expected: list[str] | None) -> dict[str, Any]:
+def _retrieval(result: dict[str, Any], tables: list[tuple[list[str], int]], values: int,
+               problems: list[validation.Finding], expected: list[str] | None,
+               qualified: list[validation.Finding] | None = None) -> dict[str, Any]:
     """What the read came to as business data, apart from whether the tool call ran: completed (rows came back),
-    partial (some did, then it stopped or columns are gone), empty (it ran and answered no rows), no_data (it read
-    no table), failed or blocked. A call that ran is not a read that returned data."""
+    partial (some did: it stopped, a reply was an error, pages are missing, or columns are gone), empty (it ran and
+    answered no rows), no_data (it read no table), failed or blocked. A call that ran is not a read that returned
+    data. `failure_code` says what happened finely (failures.CODES). `problems`: replies that are errors; `qualified`:
+    replies that are a description, a report still running, or one page of several."""
     rows = sum(total for _, total in tables)
     out: dict[str, Any] = {"tables": len(tables), "rows": rows}
     stopped = result.get("stopped")
+    qualified = qualified or []
 
-    def ended(outcome: str, kind: str | None, why: str) -> dict[str, Any]:
-        return {"outcome": outcome, **out, **({"kind": kind, "recovery": failures.RECOVERY[kind]} if kind else {}), "why": why}
+    def ended(outcome: str, kind: str | None, why: str, code: str | None = None) -> dict[str, Any]:
+        return {"outcome": outcome, **out,
+                **({"kind": kind, "recovery": failures.RECOVERY[kind]} if kind else {}),
+                **({"failure_code": code or failures.CODE_OF_KIND[kind or failures.OTHER]} if kind or code else {}),
+                "why": why}
 
     if stopped:
         kind = failures.kind_of(str(stopped.get("code")), str(stopped.get("message")))
         kind = failures.INCOMPLETE if kind == failures.OTHER else kind
+        code = failures.code_of(str(stopped.get("code")), str(stopped.get("message")), kind)
         blocked = kind == failures.AUTHORIZATION
         return ended(BLOCKED_READ if blocked else PARTIAL if rows else FAILED, kind,
                      "The steps stopped part-way" + (": the rows above are from the steps before." if rows else
-                                                     " before any rows were read."))
-    if problems and not rows:
-        kind, said = problems[0]
-        return ended(BLOCKED_READ if kind == failures.AUTHORIZATION else FAILED, kind, f"The request was sent and {said}.")
+                                                     " before any rows were read."), code)
+    if problems:
+        first = problems[0]
+        if not rows:
+            return ended(BLOCKED_READ if first.kind == failures.AUTHORIZATION else FAILED, first.kind,
+                         f"The request was sent and {first.said}.", first.code)
+        return ended(PARTIAL, first.kind, f"Rows came back, and another reply was not data: {first.said}.", first.code)
+    waiting = next((f for f in qualified if f.what == validation.PENDING), None)
+    if waiting and not rows:
+        return ended(FAILED, waiting.kind, "The report is still running: ask for the same execution again.", waiting.code)
     if not tables:
-        return ended(NO_DATA, None, "The steps ran and read no table of rows" + (
-            " (what they read is recorded as it is)." if values else "."))
+        described = next((f for f in qualified if f.what == validation.METADATA), None)
+        return ended(NO_DATA, None, ("What was read describes the report and holds no rows (" + described.said + ")."
+                                     if described else "The steps ran and read no table of rows" + (
+                                         " (what they read is recorded as it is)." if values else ".")),
+                     failures.METADATA_ONLY)
     if not rows:
         return ended(EMPTY, failures.EMPTY_DATASET, "It ran and answered with no rows for these values.")
+    pages = next((f for f in qualified if f.what == validation.PARTIAL_PAGES), None)
+    if pages:
+        return ended(PARTIAL, pages.kind, f"Rows came back, and {pages.said}.", pages.code)
     if expected:
         got = {str(c).lower() for columns, _ in tables for c in columns}
         missing = [c for c in expected if str(c).lower() not in got]
@@ -646,30 +661,50 @@ def run(ctx: ToolContext, args: RunArgs) -> dict[str, Any]:
         result = browser.execute(portal, steps, params)
     except PortalError as error:
         kind = failures.kind_of(error.code, error.message)
+        failure_code = failures.code_of(error.code, error.message, kind)
         _note_read(ctx, portal, args, steps, {"outcome": BLOCKED_READ if kind == failures.AUTHORIZATION else FAILED,
                                               "kind": kind}, error.code)
         if args.script:
-            _note_script_run(ctx, portal.id, args.script, {"outcome": FAILED, "kind": kind}, [], error.code)
+            _note_script_run(ctx, portal.id, args.script, {"outcome": FAILED, "kind": kind, "failure_code": failure_code},
+                             [], error.code)
+        detail = getattr(error, "detail", None) or {}
+        done = detail.get("steps") or {}
+        structured = {**execution.of_error(error.code, error.message, intent=args.intent, recovery=detail.get("recovery")),
+                      "steps": len(steps), "completed_steps": int(done.get("completed") or 0),
+                      **({"failed_step": done["failed"]} if done.get("failed") else {})}
         hint = (f" {MAPPED_NOTE} " + "; ".join(
             f"{m['report']}: " + (f"script {m['script']}" if m.get("script") else "its proven request") for m in mapped)
             if mapped else "") + _script_hint(ctx, portal, args) + _tried(ctx, portal, args, steps)
-        raise ToolError(error.code, portals.scrub(error.message) + hint) from None
+        raise ToolError(error.code, portals.scrub(error.message) + hint, {
+            "execution": structured, **({"readiness": detail["readiness"]} if detail.get("readiness") else {})}) from None
     retrieved = ctx.services.now().isoformat()
     evidence_ids: list[str] = []
     shown_outputs = []
     tables: list[tuple[list[str], int]] = []
-    problems: list[tuple[str, str]] = []
+    problems: list[validation.Finding] = []
+    qualified: list[validation.Finding] = []
     values = 0
     page = result.get("page", {})
     for output in result["outputs"]:
         value = output.pop("value", None)
         readable = output["action"] in ("evaluate", "read_table", "request")
         table = portals.table_from(value) if readable else None
+        # What the reply is, before it is kept (validation.py): an error is never evidence; a description, a report
+        # still running and one page of several are kept and said to be that.
+        found = validation.inspect(value, table) if readable else None
+        if found is not None and found.what == validation.ERROR:
+            problems.append(found)
+            output["reply_problem"] = found.said
+            output["failure_code"] = found.code
+            output["not_evidence"] = "This reply is an error, not data: it is not recorded as evidence and cannot be cited."
+            if value is not None:
+                output["value"] = _cap_value(portals.redact_json(value))
+            shown_outputs.append(output)
+            continue
+        if found is not None:
+            qualified.append(found)
+            output["what"] = found.public()
         if table is None:
-            problem = _reply_problem(value) if output["action"] == "request" else None
-            if problem:
-                problems.append(problem)
-                output["reply_problem"] = problem[1]
             if value is not None:
                 output["value"] = _cap_value(value)
             # Anything else a script read is evidence too, as (key, value) rows, so it can be cited as it is.
@@ -678,7 +713,8 @@ def run(ctx: ToolContext, args: RunArgs) -> dict[str, Any]:
                 columns, rows, total = pairs
                 values += 1
                 rows = portals.redact_rows(columns, [[portals.plain_cell(c) for c in row] for row in rows])
-                evidence_id = _record(ctx, portal, args, steps, output, page, columns, rows, total, retrieved)
+                evidence_id = _record(ctx, portal, args, steps, output, page, columns, rows, total, retrieved,
+                                      note=_evidence_note(found))
                 evidence_ids.append(evidence_id)
                 output.update({"evidence_id": evidence_id, "cite_as": f"[{evidence_id}]", "total_rows": total,
                                "evidence_note": "Recorded as evidence as it is (key/value rows): cite it, no need to "
@@ -688,27 +724,40 @@ def run(ctx: ToolContext, args: RunArgs) -> dict[str, Any]:
         columns, rows, total = table
         tables.append((columns, total))
         rows = portals.redact_rows(columns, [[portals.plain_cell(c) for c in row] for row in rows])
-        evidence_id = _record(ctx, portal, args, steps, output, page, columns, rows, total, retrieved)
+        evidence_id = _record(ctx, portal, args, steps, output, page, columns, rows, total, retrieved,
+                              note=_evidence_note(found))
         evidence_ids.append(evidence_id)
         shown = rows[:args.max_rows]
         while shown and len(json.dumps(shown, default=str)) > MAX_TABLE_CHARS:
             shown = shown[:max(1, len(shown) * 2 // 3)]
         output.update({"evidence_id": evidence_id, "cite_as": f"[{evidence_id}]", "columns": columns, "rows": shown,
                        "row_count": len(shown), "total_rows": total, "truncated": len(shown) < total})
+        if isinstance(value, dict):  # what the read says it read: the object, the answers it was given, its pages
+            said = {k: value[k] for k in ("report", "answered", "paging", "instance") if isinstance(value.get(k), dict | list)}
+            if said:
+                output["read"] = _cap_value(portals.redact_json(said))
         shown_outputs.append(output)
     script = _find_script(ctx, portal.id, args.script) if args.script else None
     validated = (script or {}).get("validated")
     expected = [str(c) for c in validated.get("columns") or []] if isinstance(validated, dict) else None
-    retrieval = _retrieval(result, tables, values, problems, expected)
+    retrieval = _retrieval(result, tables, values, problems, expected, qualified)
     code = str((result.get("stopped") or {}).get("code") or "") or None
     _note_read(ctx, portal, args, steps, retrieval, code)
-    data: dict[str, Any] = {"system": portal.id, "data_mode": "LIVE", "retrieval": retrieval, "outputs": shown_outputs,
+    done = result.get("steps") or {}
+    structured = execution.of_retrieval(
+        retrieval, intent=args.intent, steps=int(done.get("total") or len(steps)),
+        completed_steps=int(done["completed"]) if "completed" in done else None, failed_step=done.get("failed"),
+        failure_code=retrieval.get("failure_code"), recovery=result.get("recovery"), described=values > 0)
+    data: dict[str, Any] = {"system": portal.id, "data_mode": "LIVE", "execution": structured, "retrieval": retrieval,
+                            "outputs": shown_outputs,
                             "page": page,
                             "requests": result["log"]["requests"], "refused": result["log"]["blocked"],
                             "dialogs": result["log"]["dialogs"], "console_errors": result["log"]["console_errors"],
                             "source_text_policy": UNTRUSTED_NOTICE}
     if result.get("recovered"):
         data["recovered"] = result["recovered"]
+    if result.get("readiness") and (result.get("recovery") or structured["status"] != execution.SUCCESS):
+        data["readiness"] = result["readiness"]
     if args.script:
         columns = list(dict.fromkeys(c for found, _ in tables for c in found))
         promoted = _note_script_run(ctx, portal.id, args.script, retrieval, columns, code)
@@ -746,14 +795,27 @@ def _script_hint(ctx: ToolContext, portal: portals.Portal, args: RunArgs) -> str
             "example's format, then run the script again." if params else "")
 
 
+def _evidence_note(found: validation.Finding | None) -> str | None:
+    """What an evidence item is when it is not plain rows: said on the item itself, so a citation cannot pass a
+    description or a part off as the data."""
+    if found is None:
+        return None
+    return {validation.METADATA: "A description of the report (its definition, prompts or layout), not business rows.",
+            validation.PENDING: "The report was still running: this is its status, not its rows.",
+            validation.PARTIAL_PAGES: "Part of the result: " + found.said + "."}.get(found.what)
+
+
 def _record(ctx: ToolContext, portal: portals.Portal, args: RunArgs, steps: list[dict[str, Any]], output: dict[str, Any],
-            page: dict[str, Any], columns: list[str], rows: list[list[Any]], total: int, retrieved: str) -> str:
+            page: dict[str, Any], columns: list[str], rows: list[list[Any]], total: int, retrieved: str,
+            note: str | None = None) -> str:
     kept = rows[:MAX_EVIDENCE_ROWS]
     request = {"steps": steps, "script_name": args.script, "params": {p.name: p.value for p in args.params},
                "page": page.get("url"), "page_title": page.get("title"), "step": output["step"]}
     digest = portals.digest({"request": request, "rows": kept})
     title = (args.title or output.get("name") or page.get("title") or f"{portal.name} page").strip()[:160]
     warnings = [f"{len(kept)} of {total} rows are kept as evidence."] if total > len(kept) else []
+    if note:
+        warnings.append(note)
     return ctx.recorder.add_evidence({
         "tool": "portal_run", "system": portal.id, "system_name": portal.name,
         "report_id": f"{portal.id}-web-{digest[:12]}", "report_name": title,
@@ -793,6 +855,18 @@ def _note_script_run(ctx: ToolContext, system: str, name: str, retrieval: dict[s
     if local is not None and _runs_local(ctx, state):  # this PC's copy is the one that ran
         local["last_run"] = {"at": moment, "outcome": retrieval["outcome"],
                              **({"kind": retrieval["kind"]} if retrieval.get("kind") else {}), **({"code": code} if code else {})}
+        # An attempt, a success and a failure are three different dates (owner, 14 Dec 2026): a script that ran is not
+        # a script that returned its rows. An empty answer is neither: it counts as no failure and resets nothing.
+        local["last_attempt"] = moment
+        if ok:
+            local["last_success"] = local["last_validated"] = moment
+            local["consecutive_failures"] = 0
+            local.pop("failure_category", None)
+        elif retrieval["outcome"] != EMPTY:
+            category = str(retrieval.get("failure_code") or failures.CODE_OF_KIND.get(str(retrieval.get("kind")), failures.UNKNOWN_ERROR))
+            local["last_failure"] = {"at": moment, "outcome": retrieval["outcome"], "failure_code": category}
+            local["failure_category"] = category
+            local["consecutive_failures"] = int(local.get("consecutive_failures") or 0) + 1
         if ok:
             digest = mapping_health.script_digest(local)
             local["last_ok"] = moment[:10]
@@ -892,7 +966,9 @@ def save_script(ctx: ToolContext, args: SaveArgs) -> dict[str, Any]:
     shared_digest = (shared.get("digest") or mapping_health.script_digest(shared)) if shared else None
     if local is not None and mapping_health.script_digest(local) == digest:
         # Reworded, not changed: its version, its last good run and its validation stay.
-        entry.update({k: local[k] for k in ("version", "promoted", "validated", "last_ok", "last_run") if k in local})
+        entry.update({k: local[k] for k in ("version", "promoted", "validated", "last_ok", "last_run", "last_attempt",
+                                            "last_success", "last_validated", "last_failure", "failure_category",
+                                            "consecutive_failures") if k in local})
     else:
         earlier = max(int((local or {}).get("version") or 0), int((shared or {}).get("version") or (1 if shared else 0)))
         entry["version"] = earlier + 1

@@ -149,4 +149,4 @@ def test_installation_probe_passes_and_ignores_parent_gemini_md(tmp_path):
     assert passed, detail
     # 25 + wizard_ask_person (3 Nov 2026) + wizard_quiz_save (12 Nov) + four presentation tools (13 Nov) + mapping health
     # and the database reconciliation (14 Dec); comparing reads is task work.
-    assert "33 read-only tools" in detail
+    assert "34 read-only tools" in detail

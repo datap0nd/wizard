@@ -43,7 +43,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import portals
+from . import failures, portals, recovery, validation
+from . import portal_readiness as readiness
 from .portals import HostPolicy, Portal, PortalSettings
 
 log = logging.getLogger("wizard.portals")
@@ -105,9 +106,12 @@ class SecretStore(Protocol):
 
 
 class PortalError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, detail: dict[str, Any] | None = None):
         super().__init__(message)
         self.code, self.message = code, message
+        # What Wizard did about it before raising, for the record: the reporting readiness, the recovery attempts, the
+        # step that failed. Never session material.
+        self.detail: dict[str, Any] = detail or {}
 
 
 @dataclass
@@ -174,6 +178,9 @@ class PortalBrowser:
         self._refused = ""  # why the saved account did not get in during the renewal in hand
         self._window_portals: list[str] | None = None  # the portals the open sign-in window is for (None: all)
         self._history: list[dict[str, str]] = [h for h in self._state().get("history", []) if isinstance(h, dict)][-HISTORY:]
+        # Whether each portal's reporting application is ready, apart from its sign-in (portal_readiness.py): this
+        # person's own, never shared. Forgotten when the browser closes or the sign-in ends.
+        self._readiness: dict[str, readiness.Track] = {}
     # State without secrets: the hosts sign-in went through and when it last happened --------------------------------
     def _state(self) -> dict[str, Any]:
         try:
@@ -343,6 +350,8 @@ class PortalBrowser:
         if not self._headed:
             self._note_session()
         context, self._context, self._page = self._context, None, None
+        for track in self._readiness.values():
+            track.forget("Wizard's browser closed")
         if context is not None:
             with contextlib.suppress(Exception):  # the browser may already have exited
                 context.close()
@@ -589,6 +598,8 @@ class PortalBrowser:
         pages = [page_id for page_id, _, url in portal.pages if (urlsplit(url).hostname or "").lower() == host]
         if not pages and signed_in:
             return  # a read that ended elsewhere (an identity provider's page) says nothing of the portal's sign-in
+        if not signed_in and portal.id in self._readiness:
+            self._readiness[portal.id].forget("the portal's sign-in ended")
         self._record([{"id": page_id, "state": "signed_in" if signed_in else "signed_out", "host": host,
                        **({} if signed_in else {"needed": True, "why": why})}
                       for page_id in pages or [page_id for page_id, _, _ in portal.pages]])
@@ -863,6 +874,135 @@ class PortalBrowser:
         self._note("the person", "removed the saved account")
         return self.account_state()
 
+    # The reporting application's readiness (portal_readiness.py) -------------------------------------------------------
+    def _track(self, portal: Portal) -> readiness.Track:
+        return self._readiness.setdefault(portal.id, readiness.Track())
+
+    def readiness_state(self, portal_id: str) -> dict[str, Any]:
+        """What Wizard last found of a portal's reporting application, without touching the browser."""
+        track = self._readiness.get(portal_id)
+        return track.public() if track is not None else readiness.Track().public()
+
+    def _on_portal(self, page: Any, portal: Portal) -> bool:
+        return (urlsplit(getattr(page, "url", "") or "").hostname or "").lower() in portal.hosts
+
+    def _probe(self, page: Any, platform: str) -> dict[str, Any] | None:
+        """What the page holds of the reporting application now, without a request; None while it cannot be asked (it
+        is navigating, or the frame was replaced)."""
+        try:
+            value = page.main_frame.evaluate(_script(readiness.PROBE[platform], {}, 10_000))
+        except Exception:  # noqa: BLE001 - navigating, a frame replaced, a page of another origin
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _await_app(self, page: Any, portal: Portal, platform: str, wait_s: float, expect: bool = False,
+                   start: bool = False) -> dict[str, Any] | None:
+        """Wait for a reporting application that is on its way: while the page loads, while a Nexacro client starts,
+        and on the portal's own start page until its session shows (its scripts may finish after the page has loaded).
+        `start`: this load was of the start page, wherever the portal then led the browser. Returns at once on any
+        other page, on a sign-in, and as soon as the session is there. A start page that never showed a session is
+        remembered, so later loads of it are waited for only briefly, unless a recovery expects the application
+        (`expect`)."""
+        track = self._track(portal)
+        if track.no_session_on_start and not expect:
+            wait_s = min(wait_s, 3)
+        deadline = time.monotonic() + wait_s
+        while True:
+            probe = self._probe(page, platform)
+            if probe is not None and (probe.get("session") or probe.get("stage") == "sign_in"):
+                if probe.get("session"):
+                    track.no_session_on_start = False
+                return probe
+            if self._signs_in(page, portal):
+                return probe
+            at_start = platform in readiness.MAY_OPEN_START and (start or _is_start(getattr(page, "url", "") or "", portal))
+            on_its_way = probe is None or probe.get("stage") in ("loading", "starting", "menu_loading") or at_start
+            if not on_its_way:
+                return probe
+            if time.monotonic() >= deadline:
+                if at_start and probe is not None and probe.get("stage") == "elsewhere":
+                    track.no_session_on_start = True
+                return probe
+            with contextlib.suppress(Exception):
+                page.wait_for_timeout(300)
+
+    def _ensure_ready(self, page: Any, portal: Portal, *, navigate: bool = True, force: bool = False,
+                      wait_s: float = readiness.WAIT_S) -> dict[str, Any]:
+        """The portal's reporting application ready for a read, or the state that says why not. A readiness checked a
+        moment ago on this same page is reused and nothing is sent. Otherwise: a sign-in page is the sign-in's business
+        (signed out); an application that is starting is waited for; one that is not on the page at all is opened the
+        portal's own way, from its start page (never for a Nexacro client, which is not reloaded); then one light
+        authorized read checks the session. A session the check finds expired gets the start page once more, so the
+        portal issues a new one through its own sign-on. Nothing here signs in, and nothing asks the person."""
+        platform = readiness.PLATFORM.get(portal.id)
+        track = self._track(portal)
+        if platform is None:
+            return track.public()
+        opened = False
+        for _ in (1, 2):
+            probe = self._probe(page, platform)
+            session = bool(probe and probe.get("session"))
+            checked = probe.get("verified_ms_ago") if probe else None
+            if session and not force and track.healthy() and (
+                    platform == readiness.NEXACRO or (isinstance(checked, int | float) and checked < readiness.READY_FOR_S * 1000)):
+                return {**track.public(), "reused": True}
+            if (probe is not None and probe.get("stage") == "sign_in") or self._signs_in(page, portal):
+                if self._settle(page, portal, 4):
+                    track.move(readiness.SIGNED_OUT, "the portal shows its sign-in page")
+                    return track.public()
+                continue  # single sign-on brought the portal back: look again
+            if not session or force:
+                here = self._on_portal(page, portal)
+                shell = bool(probe and (probe.get("content_frame") or probe.get("stage") in ("loading", "starting", "menu_loading")))
+                if navigate and not opened and platform in readiness.MAY_OPEN_START and (force or not here or not shell):
+                    opened, force = True, False
+                    track.move(readiness.INITIALIZING, "the reporting application was not on the page: opened the portal's "
+                                                       "start page")
+                    self._goto(page, portal, portal.url, timeout=60_000)
+                elif track.state != readiness.INITIALIZING:
+                    track.move(readiness.INITIALIZING, "waiting for the reporting application")
+                probe = self._await_app(page, portal, platform, wait_s, expect=opened, start=opened)
+                if self._signs_in(page, portal):
+                    if self._settle(page, portal):
+                        track.move(readiness.SIGNED_OUT, "the portal asked for a sign-in")
+                        return track.public()
+                    probe = self._await_app(page, portal, platform, wait_s, expect=opened, start=opened)
+                if not (probe and probe.get("session")):
+                    track.move(readiness.AUTHENTICATED if self._on_portal(page, portal) else readiness.UNKNOWN,
+                               f"the reporting application did not start within {int(wait_s)} s")
+                    return track.public()
+            try:
+                verdict = page.main_frame.evaluate(_script(readiness.VERIFY[platform], {}, 20_000))
+            except Exception as error:  # noqa: BLE001 - the page went while it was checked
+                track.move(readiness.UNKNOWN, f"the check did not finish: {_first_line(error)[:120]}")
+                return track.public()
+            state = readiness.state_of_verdict(verdict)
+            if state == readiness.READY:
+                track.verified(str(verdict.get("by") or "a light read"))
+                return track.public()
+            said = portals.scrub(str((verdict or {}).get("said") or ""))[:160]
+            if state == readiness.EXPIRED and navigate and not opened and platform in readiness.MAY_OPEN_START:
+                track.move(readiness.EXPIRED, said)
+                force = True  # the page's session is stale: the start page once more, for a new one
+                continue
+            track.move(state, said)
+            return track.public()
+        return track.public()
+
+    def ensure_reporting_ready(self, portal: Portal, operation: str = "read", target: str | None = None,
+                               timeout: float | None = None) -> dict[str, Any]:
+        """The portal's reporting application made ready in the person's own Wizard browser, as one job: the state it
+        came to and the transitions on the way. Used before a read by execute itself; callable on its own (a
+        diagnostic, a test). `operation` and `target` are for the record."""
+        def job() -> dict[str, Any]:
+            self._used[portal.id] = time.monotonic()
+            page = self._ready_page()
+            if not _on_web(page.url):
+                self._goto(page, portal, portal.url, timeout=60_000)
+            found = self._ensure_ready(page, portal, wait_s=min(timeout or readiness.WAIT_S, 60))
+            return {**found, "portal": portal.id, "operation": operation, **({"target": target} if target else {})}
+        return self.run(job)
+
     # Gemini's steps ----------------------------------------------------------------------------------------------------
     def _ready_page(self) -> Any:
         if self._headed:
@@ -889,80 +1029,153 @@ class PortalBrowser:
     def execute(self, portal: Portal, steps: list[dict[str, Any]], params: dict[str, Any]) -> dict[str, Any]:
         """Run Gemini's steps on the browser thread; see portal_tools.Step for what each step does. A read that meets
         a sign-in is renewed by Wizard where it can be (_renew) and run once more; `recovered` in the result says so.
-        Only a sign-in Wizard could not renew raises sign_in_required, and marks the portal as needing the person."""
-        def attempt(page: Any, started: float) -> tuple[list[dict[str, Any]], PortalError | None, Any]:
+        Only a sign-in Wizard could not renew raises sign_in_required, and marks the portal as needing the person.
+
+        Before the steps, and after a step loads a page of the portal, the portal's reporting application is made ready
+        (_ensure_ready, _await_app): signed in is not ready. A read that still failed because the application was not
+        ready is recovered once within the call (recovery.py): the application is waited for or opened the portal's own
+        way, checked with a light read, and the steps run again from the first, unless a step before the failed one
+        already acted on the portal (a report is never started twice). The result says what happened: `steps`
+        (completed, failed), `readiness`, `recovery`."""
+        platform = readiness.PLATFORM.get(portal.id)
+
+        def attempt(page: Any, started: float) -> tuple[list[dict[str, Any]], PortalError | None, Any, int | None, int]:
             assert self._log is not None
             outputs: list[dict[str, Any]] = []
             stopped: PortalError | None = None
+            failed: int | None = None
+            completed = 0
             # A new page, or the error page a load that failed left behind: the portal's start page first.
             if not _on_web(page.url) and steps and steps[0].get("action") not in ("goto", "request"):
                 self._goto(page, portal, portal.url, timeout=60_000)
+            first = steps[0].get("action") if steps else None
+            if platform is not None and first not in (None, "goto", "use_page", "back") and not (
+                    platform == readiness.NEXACRO and first == "request"):
+                found = self._ensure_ready(page, portal)
+                page = self._page or page
+                if found["state"] == readiness.EXPIRED:
+                    return outputs, PortalError("session_needed", f"{portal.name}'s reporting session ended and its start "
+                                                                  "page did not issue a new one."), page, 1, 0
+                if found["state"] == readiness.ACCESS_DENIED:
+                    return outputs, PortalError("access_denied", f"{portal.name}'s reporting application refused this "
+                                                                 "person's own menu: they have no access to it. "
+                                                                 "Signing in again does not change that."), page, 1, 0
             for index, step in enumerate(steps):
                 if time.monotonic() - started > CALL_LIMIT_S - 20:
                     stopped = PortalError("browser_timeout", f"Stopped before step {index + 1}: the steps took too long.")
+                    failed = index + 1
                     break
                 page = self._page or page
                 refused_before = len(self._log.blocked)
                 try:
                     result = self._step(page, portal, step, params)
+                    fault = _not_ready(result.get("value")) if result is not None and step.get("action") in (
+                        "evaluate", "request") else None
+                    if fault is not None:  # the step answered, and what it answered says the application was not ready
+                        raise PortalError("app_not_ready" if fault.code == failures.APPLICATION_NOT_READY
+                                          else "reporting_not_ready", f"[{fault.code}] it returned: {fault.said}")
                 except PortalError as error:
                     stopped = PortalError(error.code, f"Step {index + 1} ({step.get('action')}): {error.message}")
+                    failed = index + 1
                     break
                 except Exception as error:  # noqa: BLE001 - Playwright's own errors, in words
                     refused = self._log.blocked[refused_before:]
                     code = "request_refused" if refused else "step_failed"
                     stopped = PortalError(code, f"Step {index + 1} ({step.get('action')}) failed: {_first_line(error)}.")
+                    failed = index + 1
                     break
+                completed += 1
                 if result is not None:
                     outputs.append({"step": index + 1, "action": step.get("action"),
                                     "name": step.get("save_as") or None, **result})
-            return outputs, stopped, self._page or page
+                if platform is not None and step.get("action") == "goto" and not (result or {}).get("kept"):
+                    page = self._page or page
+                    if self._on_portal(page, portal):  # the application may finish starting after the page has loaded
+                        self._await_app(page, portal, platform, readiness.WAIT_S, start=_is_start(
+                            _address(portal, str(step.get("url") or ""), page.url), portal))
+            return outputs, stopped, self._page or page, failed, completed
 
         def job() -> dict[str, Any]:
             self._log = CallLog()
             started = time.monotonic()
             self._used[portal.id] = started
             recovered = None
+            recover = recovery.Recovery(recovery.Budget(attempts=2, seconds=RENEW_BY_S), started=started)
+
+            def detail(failed: int | None = None, completed: int = 0) -> dict[str, Any]:
+                return {"steps": {"total": len(steps), "completed": completed, **({"failed": failed} if failed else {})},
+                        **({"readiness": self.readiness_state(portal.id)} if platform is not None else {}),
+                        **({"recovery": recover.public()} if recover.attempts else {})}
             try:
-                outputs, stopped, page = attempt(self._ready_page(), started)
+                outputs, stopped, page, failed, completed = attempt(self._ready_page(), started)
                 needs_session = stopped is not None and stopped.code == "session_needed"
                 if needs_session or self._signs_in(page, portal):  # the read met a sign-in: its steps did not read
                     late = time.monotonic() - started > RENEW_BY_S
                     if needs_session or self._settle(page, portal):
                         recovered = self._renew(page, portal, self._start_for(portal, steps, page))
+                        recover.record(failures.SESSION_EXPIRED, recovery.RENEW,
+                                       recovery.DONE if recovered else recovery.UNCHANGED, recovered or "")
                     else:  # single sign-on was already on its way back while the steps ran
                         recovered = "single sign-on renewed it"
                         self._note(portal.name, "the sign-in had ended; single sign-on renewed it")
+                        recover.record(failures.SESSION_EXPIRED, recovery.RENEW, recovery.DONE, recovered)
                     if recovered is None:
                         why = self._why_not_renewed()
                         self._read_was(portal, page, signed_in=False, why=why)
                         self._note(portal.name, f"a read needed it and its sign-in had ended; {why}")
-                        raise PortalError("sign_in_required", _ask_person(portal, why))
+                        raise PortalError("sign_in_required", _ask_person(portal, why), detail(failed, completed))
                     if late:  # the steps already took most of the call: the next call reads, signed in
                         self._read_was(portal, self._page or page, signed_in=True)
                         raise PortalError("session_renewed",
                                           f"{portal.name}'s sign-in had ended during this read; {recovered}. Nothing was "
-                                          "read in this call: send the same call once more.")
+                                          "read in this call: send the same call once more.", detail(failed, completed))
                     self._log = CallLog()  # what the steps did before the sign-in came back is not the read's log
-                    outputs, stopped, page = attempt(self._page or page, started)
+                    outputs, stopped, page, failed, completed = attempt(self._page or page, started)
                     if self._settle(page, portal, 3):
                         why = "it was renewed, and the portal asked again during the read"
                         self._read_was(portal, page, signed_in=False, why=why)
                         self._note(portal.name, f"a read needed it; {why}")
-                        raise PortalError("sign_in_required", _ask_person(portal, why))
+                        raise PortalError("sign_in_required", _ask_person(portal, why), detail(failed, completed))
+                    recovered = (f"{portal.name}'s sign-in had ended: {recovered}, and the steps ran again from the "
+                                 "first. This result is the second run's.")
+                # The portal is signed in and the read failed because its reporting application was not ready: that is
+                # Wizard's to put right, not the person's and not a reason to leave the portal.
+                while stopped is not None and platform is not None and failed is not None:
+                    code = failures.code_of(stopped.code, stopped.message)
+                    if code not in (failures.APPLICATION_NOT_READY, failures.REPORTING_SESSION_UNAVAILABLE):
+                        break
+                    if any(step.get("action") not in SAFE_TO_REPEAT for step in steps[:failed - 1]):
+                        break  # a step before it acted on the portal: running it twice could start a report twice
+                    if not recover.run(code, _Strategy(self, self._page or page, portal, platform)):
+                        break
+                    self._log = CallLog()
+                    outputs, stopped, page, failed, completed = attempt(self._page or page, started)
+                    if stopped is None or failures.code_of(stopped.code, stopped.message) != code:
+                        said = "it was waited for" if recover.attempts[-1]["action"] == recovery.WAIT else \
+                            "Wizard opened the portal's start page and checked it with a light read"
+                        recovered = (f"{portal.name} was signed in and its reporting application was not ready: {said}, "
+                                     "and the steps ran again from the first. This result is the second run's.")
                 self._read_was(portal, page, signed_in=True)
                 if stopped is not None and not outputs:
+                    stopped.detail = detail(failed, completed)
+                    if failures.code_of(stopped.code, stopped.message) in (
+                            failures.APPLICATION_NOT_READY, failures.REPORTING_SESSION_UNAVAILABLE) and platform is not None:
+                        stopped.message += (f" {portal.name} is signed in: this is its reporting application, which "
+                                            f"{readiness.SAID[self._track(portal).state]}"
+                                            + (", after Wizard tried to start it" if recover.attempts else "")
+                                            + ". It is not a sign-in problem: do not ask the person to sign in.")
                     raise stopped
-                result = {"outputs": outputs, **self._page_state(page), "log": self._finish_log()}
+                result = {"outputs": outputs, **self._page_state(page), "log": self._finish_log(), **detail(failed, completed)}
                 if recovered:
-                    result["recovered"] = (f"{portal.name}'s sign-in had ended: {recovered}, and the steps ran again "
-                                           "from the first. This result is the second run's.")
+                    result["recovered"] = recovered
                 if stopped is not None:
                     result["stopped"] = {"code": stopped.code, "message": stopped.message,
                                          "note": "The steps before this one ran; their results are above."}
                 return result
             except PortalError as error:
                 error.message += self._log_note()
+                if not error.detail:
+                    error.detail = detail()
                 raise
             except Exception as error:  # noqa: BLE001 - the browser failed outside a step: Gemini reads it, the run goes on
                 log.warning("portal browser: %s failed outside a step: %s", portal.id, _first_line(error))
@@ -972,7 +1185,7 @@ class PortalBrowser:
                     f"Wizard's browser failed while reading {portal.name}: {_first_line(error)}. Nothing was read in this "
                     "call. It can be sent once more (Wizard starts its browser again if it closed); if it fails again, "
                     f"answer with what the other sources read and say that {portal.name} could not be read."
-                    ) + self._log_note()) from None
+                    ) + self._log_note(), detail()) from None
             finally:
                 self._log = None
         return self.run(job)
@@ -1210,7 +1423,8 @@ R.data = W.parse(__text);
 """
 # Without a script: one dataset with rows comes back as a table (evidence); otherwise an outline to write a script from.
 DEFAULT_REPLY = """const sets = (R.data && R.data.datasets) || null;
-if (sets) {
+const page = /^\\s*(<!doctype html|<html[\\s>])/i.test(R.text);  // a page (a sign-in, an error page), not a data reply
+if (sets && !page) {
   const full = Object.keys(sets).filter(name => sets[name].rows.length);
   const code = Number((R.data.parameters || {}).ErrorCode || 0);
   if (R.status < 400 && code >= 0 && full.length === 1) return {...sets[full[0]], total_rows: sets[full[0]].rows.length, dataset: full[0]};
@@ -1219,6 +1433,44 @@ if (sets) {
 }
 if (R.data && R.data.json !== undefined && R.status < 400) return R.data.json;
 return {status: R.status, contentType: R.contentType, text: R.text.slice(0, 4000)};"""
+
+
+# Steps that only move to a page or look at it: a read that failed after nothing but these may run again from the
+# first. Anything else (a click, a script, a request) may have started something in the portal.
+SAFE_TO_REPEAT = frozenset({"goto", "wait", "look", "use_page", "back"})
+
+
+def _not_ready(value: Any) -> validation.Finding | None:
+    """A step's value that is itself the message of a reporting application that was not ready (a script that returned
+    its error instead of throwing it)."""
+    if not isinstance(value, dict | str) or (isinstance(value, dict) and ("rows" in value or len(value) > 12)):
+        return None
+    found = validation.inspect(value)
+    if found is not None and found.what == validation.ERROR and found.code in (
+            failures.APPLICATION_NOT_READY, failures.REPORTING_SESSION_UNAVAILABLE):
+        return found
+    return None
+
+
+class _Strategy:
+    """What Wizard's browser can do about a reporting application that was not ready (recovery.Strategy)."""
+
+    def __init__(self, browser: PortalBrowser, page: Any, portal: Portal, platform: str):
+        self.browser, self.page, self.portal, self.platform = browser, page, portal, platform
+
+    def supports(self, action: str) -> bool:
+        return action == recovery.WAIT or (action == recovery.ESTABLISH and self.platform in readiness.MAY_OPEN_START)
+
+    def carry_out(self, action: str) -> bool:
+        if action == recovery.WAIT:
+            before = self.browser._probe(self.page, self.platform)
+            if before is not None and before.get("session"):
+                return False  # it is there already: waiting changes nothing
+            probe = self.browser._await_app(self.page, self.portal, self.platform, readiness.RECOVER_WAIT_S, expect=True)
+            return bool(probe and probe.get("session"))
+        found = self.browser._ensure_ready(self.browser._page or self.page, self.portal, force=True,
+                                           wait_s=readiness.RECOVER_WAIT_S)
+        return bool(found["state"] == readiness.READY)
 
 
 def _first_line(error: BaseException) -> str:
@@ -1252,6 +1504,13 @@ def _unreachable(portal: Portal, url: str, code: str, retried: bool) -> str:
             "send the call once more; if it fails again, answer with what the other sources read, say that "
             f"{portal.name} could not be reached and what it would have added, and never fill in its data. The person "
             "can ask again once the connection is back.")
+
+
+def _is_start(current: str, portal: Portal) -> bool:
+    """The browser is on the portal's own start page (its query and #fragment aside), not merely under it."""
+    there, here = urlsplit(portal.url), urlsplit(current)
+    return (there.scheme, (there.hostname or "").lower(), there.port, (there.path or "/").rstrip("/")) == (
+        here.scheme, (here.hostname or "").lower(), here.port, (here.path or "/").rstrip("/"))
 
 
 def _same_page(target: str, current: str, portal: Portal) -> bool:

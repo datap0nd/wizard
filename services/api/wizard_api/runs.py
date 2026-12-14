@@ -20,6 +20,7 @@ from typing import Any
 
 from wizard_agent.prompting import STOPPED, compose, left_to_do, squeeze, steer_text, step_words, systems_changed_text
 from wizard_agent.runtime import AgentFailure, AgentRequest, AgentRuntime, Turn, redact
+from wizard_connectors import execution
 from wizard_connectors.attachment_tables import index as table_index
 from wizard_connectors.entitlements import Identity
 from wizard_connectors.tools import Services, ToolContext, ToolError, ToolOutcome, ToolRegistry
@@ -531,8 +532,12 @@ def tool_summary(name: str, outcome: ToolOutcome) -> str:
         text = (f"{len(tables)} table(s), {sum(o['total_rows'] for o in tables):,} rows" if tables
                 else f"on {page}" if page else "done")
         stopped = data.get("stopped") or {}
-        return text + (f" · stopped: {stopped.get('code')}: {str(stopped.get('message') or '')[:240]}" if stopped else "") + (
-            f" · {len(data['refused'])} request(s) refused" if data.get("refused") else "")
+        own = data.get("execution") or {}
+        lead = "" if own.get("status") in (None, execution.SUCCESS) else (
+            execution.SAID[own["status"]] + (f" ({own['failure_code']})" if own.get("failure_code") else "") + " · ")
+        return lead + text + (f" · stopped: {stopped.get('code')}: {str(stopped.get('message') or '')[:240]}" if stopped else "") + (
+            f" · {len(data['refused'])} request(s) refused" if data.get("refused") else "") + (
+            " · recovered by Wizard" if data.get("recovered") else "")
     if name == "portal_guide":
         return f"{data.get('name')} guide · {len(data.get('saved_scripts', []))} saved script(s)"
     if name == "wizard_dashboards":
@@ -612,6 +617,21 @@ def tool_summary(name: str, outcome: ToolOutcome) -> str:
     if "report_id" in data:
         return str(data.get("name", ""))
     return "done"
+
+
+def tool_event(call_id: str, name: str, outcome: ToolOutcome) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A finished call's event and its structured result. `ok` says the step did what it was for; `transport_ok` says
+    the tool answered. A read that stopped at a step, met an error or was refused its data is not ok though the tool
+    ran, and one that is partial, empty, still running or only a description is ok with its `status` saying which."""
+    structured = execution.of_outcome(name, outcome.ok, outcome.data, outcome.error_code, outcome.error_message)
+    step_ok = outcome.ok and structured["status"] not in execution.NOT_OK
+    finished: dict[str, Any] = {"call_id": call_id, "name": name, "ok": step_ok, "duration_ms": outcome.duration_ms,
+                                "summary": tool_summary(name, outcome), **execution.event_fields(structured)}
+    if not outcome.ok:
+        finished["error_code"] = outcome.error_code
+    elif not step_ok:
+        finished["error_code"] = str((outcome.data.get("stopped") or {}).get("code") or structured.get("failure_code") or "failed")
+    return finished, structured
 
 
 def entitled_to(identity: Identity, evidence: dict[str, Any]) -> bool:
@@ -973,12 +993,26 @@ class RunManager:
                              outcome="ok" if outcome.ok else str(outcome.error_code),
                              detail={"filters": [f.get("field") for f in args.get("filters", []) if isinstance(f, dict)],
                                      "group_by": args.get("group_by")})
-        finished: dict[str, Any] = {"call_id": call_id, "name": name, "ok": outcome.ok, "duration_ms": outcome.duration_ms,
-                                    "summary": tool_summary(name, outcome)}
-        if not outcome.ok:
-            finished["error_code"] = outcome.error_code
+        # What the call came to, apart from whether it ran (execution.py): a read that stopped at a step, met an error
+        # or read nothing it was for is not an `ok` step, though the tool answered (owner, 14 Dec 2026: a read that
+        # stopped at its second step was recorded `ok: true`).
+        finished, structured = tool_event(call_id, name, outcome)
+        step_ok = bool(finished["ok"])
         run.last_tool = f"{name} at {datetime.now().strftime('%H:%M:%S')}: " + (
-            "ok" if outcome.ok else f"{outcome.error_code}: {outcome.error_message or ''}".strip(": "))
+            "ok" if step_ok else f"{finished['error_code']}: {outcome.error_message or structured.get('failure_code') or ''}".strip(": "))
+        if self.settings.diagnostics and spec and spec.category == "source" and (
+                structured["status"] != execution.SUCCESS or structured.get("recovery_attempts") or outcome.data.get("recovered")):
+            # For the developer view and the run's history: what the read chose, what it met and what Wizard did about
+            # it. Structured and redacted by the tool; never a session, a token or a row.
+            retrieval = outcome.data.get("retrieval") if isinstance(outcome.data.get("retrieval"), dict) else {}
+            await self.emit(run, "diagnostic", {
+                "source": "read", "call_id": call_id, "tool": name, "system": system_of(name, args),
+                "outcome": structured["status"], "execution": structured,
+                **({"approach": run_outcome.approach(name, args)} if run_outcome.is_read(name) else {}),
+                **({"readiness": outcome.data["readiness"]} if outcome.data.get("readiness") else {}),
+                **({"recovered": outcome.data["recovered"]} if outcome.data.get("recovered") else {}),
+                **({"retrieval": {k: retrieval[k] for k in ("outcome", "rows", "tables", "kind", "why", "tried") if k in retrieval}}
+                   if retrieval else {})})
         first = outcome.data.get("evidence_id") or (outcome.data.get("evidence_ids") or [None])[0] if outcome.ok else None
         if first:  # a brief's test run reads several queries; the step shows its first
             evidence = self.store.evidence(run.conversation_id, first)[0]

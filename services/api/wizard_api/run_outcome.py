@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from wizard_connectors import failures
+from wizard_connectors import execution, failures
 from wizard_connectors.mapping_health import BLOCKED_READ, COMPLETED, EMPTY, FAILED, NO_DATA, PARTIAL
 from wizard_connectors.tools import ToolOutcome
 
@@ -22,6 +22,11 @@ READ_TOOLS = frozenset({"portal_run", "wizard_query_postgresql", "wizard_query_a
                         "wizard_read_dashboard", "wizard_task_read_file"})
 CANNOT_REACH = frozenset({failures.AUTHENTICATION, failures.AUTHORIZATION, failures.UNREACHABLE})
 MAX_TRIED = 6
+FALLBACK_TOOL = "wizard_declare_fallback"
+# What a run can be asked to deliver besides its answer: said apart in the outcome, so a presentation that was made
+# does not stand for the data it needed (owner, 14 Dec 2026).
+RETRIEVE = "retrieve the data"
+DELIVERABLES = {"deck_id": "create the presentation", "visual_id": "draw the chart", "attachment_id": "edit the file"}
 SAID = {DONE: "Completed", PARTLY: "Partly completed", BLOCKED: "Blocked"}
 
 
@@ -51,16 +56,32 @@ class Reads:
     by_system: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # Calls that failed for a reason the same call cannot change, by signature: {system, kind, code, message}.
     failed: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # What the run made besides its answer (a presentation, a chart, an edited file), each once.
+    made: list[str] = field(default_factory=list)
+    # What Gemini declared a fallback source covers (wizard_declare_fallback), the last declaration per failed source.
+    fallbacks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    recovery_attempts: int = 0  # what Wizard did by itself about failed reads in this run (recovery.py)
 
     def note(self, name: str, args: dict[str, Any], category: str | None, system: str | None, signature: str,
              outcome: ToolOutcome) -> None:
         """Keep what one executed call came to (a call the gate refused never reaches here)."""
         key = system or name
+        own = outcome.data.get("execution")
+        if isinstance(own, dict):
+            self.recovery_attempts += int(own.get("recovery_attempts") or 0)
         if outcome.ok:
+            if name == FALLBACK_TOOL and isinstance(outcome.data.get("fallback"), dict):
+                self.fallbacks[str(outcome.data["fallback"]["instead_of"])] = outcome.data["fallback"]
+                return
+            for field_name, objective in DELIVERABLES.items():
+                if field_name in outcome.data and objective not in self.made:
+                    self.made.append(objective)
             if name.startswith("portal_"):  # the portal's page moved on: a call that failed before may differ now
                 self.failed = {s: f for s, f in self.failed.items() if f["system"] != key}
             if category != "source":
                 return
+            if isinstance(own, dict) and own.get("intent") == execution.DESCRIBE and own.get("status") == execution.SUCCESS:
+                return  # an inspection that was asked for as one: it is not a read of the data, good or bad
             retrieval = outcome.data.get("retrieval")
             if isinstance(retrieval, dict) and retrieval.get("outcome"):
                 self._add(key, name, args, str(retrieval["outcome"]), retrieval.get("kind"), None)
@@ -133,12 +154,40 @@ class Reads:
                 if tried:
                     entry["tried"] = tried
             sources.append(entry)
-        open_ = [s for s in sources if s["last"] in (FAILED, BLOCKED_READ, PARTIAL, NO_DATA)]
+        returned = {s["system"] for s in sources if s["returned_data"] and s["last"] in (COMPLETED, PARTIAL, EMPTY)}
+        open_ = []
+        for source in sources:
+            if source["last"] not in (FAILED, BLOCKED_READ, PARTIAL, NO_DATA):
+                continue
+            fallback = self.fallbacks.get(source["system"])
+            if fallback is not None and fallback["used"] in returned:
+                source["fallback"] = {**fallback, "used_name": names.get(fallback["used"], fallback["used"])}
+                if fallback["coverage"] == "equivalent" and not source["returned_data"]:
+                    continue  # the same data came from another source: nothing asked for is missing
+            open_.append(source)
         any_data = any(s["returned_data"] for s in sources)
         state = BLOCKED if open_ and not any_data else PARTLY if open_ or (stopped and sources) else DONE
-        why = [f"{s['name']}: {failures.SAID.get(s['kind'], 'it failed')}" for s in open_]
+        why = []
+        for source in open_:
+            said = f"{source['name']}: {failures.SAID.get(source['kind'], 'it failed')}"
+            fallback = source.get("fallback")
+            if fallback:
+                said += f"; answered from {fallback['used_name']} instead ({fallback['coverage'].replace('_', ' ')}: {fallback['differs']})"
+            why.append(said)
         if stopped and state != DONE:
             why.append(stopped)
         empty = [s["name"] for s in sources if s["last"] == EMPTY and not s["returned_data"]]
-        return {"state": state, "said": SAID[state], "why": why, "sources": sources,
-                **({"no_rows_from": empty} if empty else {})}
+        covered = [f"{s['name']} could not be read; {s['fallback']['used_name']} holds the same data ({s['fallback']['differs']})"
+                   for s in sources if s.get("fallback") and s not in open_]
+        # Each thing the request was for, apart: making a presentation is not reading the data it needed.
+        objectives = [{"objective": RETRIEVE, "state": state}] if sources else []
+        objectives += [{"objective": made, "state": DONE, **({"qualified": "the data it needed was not all read"}
+                                                             if state != DONE and sources else {})} for made in self.made]
+        said = SAID[state]
+        if self.made and state != DONE and sources:
+            said += ": " + " and ".join(m.split(" ", 1)[1] for m in self.made) + (" was" if len(self.made) == 1 else " were") + \
+                " made, and not all the data needed was read"
+        return {"state": state, "said": said, "why": why, "sources": sources,
+                **({"no_rows_from": empty} if empty else {}), **({"covered_by_another_source": covered} if covered else {}),
+                **({"objectives": objectives} if self.made else {}),
+                **({"recovery_attempts": self.recovery_attempts} if self.recovery_attempts else {})}
