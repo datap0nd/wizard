@@ -64,7 +64,7 @@ contracts        PASS   Published contracts match the code (re-exported: 4 tools
 lint             PASS   ruff: All checks passed
 types            PASS   mypy: no issues found in 101 source files
 python-tests     PASS   1046 passed, 4 skipped, 76 deselected
-gemini-cli       BLOCKED  Gemini CLI not installed in this container (CI runs it)
+gemini-cli       PASS   5 passed (real Gemini CLI 0.62.0, offline fake model replies)
 claude-code      PASS   2 passed
 postgres         BLOCKED  no PostgreSQL test server here (CI runs it)
 portal-browser   PASS   46 passed (real Chromium against simulated portals and a simulated identity provider)
@@ -76,6 +76,9 @@ web-build        PASS   vite build
 e2e              PASS   32 passed (Playwright's Chromium, CI=1; this container has no Edge, so the default channel fails to start)
 live-parity      BLOCKED  live ASAP parity not configured (WIZARD_PARITY_* unset)
 ```
+
+The first push to main failed CI on one assertion that runs only with the real Gemini CLI (the installation probe's
+tool count, 31 → 33 with the two health tools); the CLI was then installed here, the count corrected and the layer run.
 
 **Not verified, and why.** Nothing here ran against the real portals, their single sign-on, their idle timeouts,
 the real database's catalog or DPAPI: this container has none of them. The sign-in was tested in a real Chromium
