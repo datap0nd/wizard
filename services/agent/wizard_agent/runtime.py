@@ -86,6 +86,10 @@ class ToolBridge(Protocol):
         """How long one model step took, waits for Google included: a slow run keeps more time back for its answer."""
         ...
 
+    def seconds_left(self) -> float:
+        """Seconds until the run's own time limit."""
+        ...
+
     def handover(self) -> dict[str, Any]:
         """What the run has gathered so far, for a model that writes the answer without tools (Eco): `findings` (the
         words since the last step), `asked` (the model asked the person a question and ends its turn with it),

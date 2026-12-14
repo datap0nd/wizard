@@ -415,6 +415,9 @@ class Bridge:
     def step_took(self, seconds: float) -> None:
         self.run.slowest_step = max(self.run.slowest_step, seconds)
 
+    def seconds_left(self) -> float:
+        return self.manager.settings.run_timeout_s - (time.monotonic() - self.run.started)
+
     def handover(self) -> dict[str, Any]:
         run, store = self.run, self.manager.store
         mine = set(run.evidence_ids)
@@ -668,6 +671,10 @@ class RunManager:
             raise Busy("Wizard is busy. Try again in a minute.")
         run_id = new_id("run")
         agent = self.runtime_for(identity)
+        if kind != "ask":
+            # In Eco only a question is shared between two models. A check, a brief, a task and a portal map are tool
+            # work from start to end: Gemini's run, recorded and named as Gemini's.
+            agent = getattr(agent, "worker", agent)
         shown_output = output if kind == "ask" and output in OUTPUTS else "analysis"
         row = {"id": run_id, "conversation_id": conversation_id, "user_id": identity.id, "kind": kind,
                "question": question, "status": "queued", "runtime": agent.kind, "runtime_label": agent.label(),
@@ -877,7 +884,8 @@ class RunManager:
         self._publish(run, kind, payload)
         if kind == "model_usage" and run.budget and run.paid and not run.ended:
             used = int(run.usage.get(run.paid, {}).get("units") or 0)
-            if before >= usage_guard.HARD_STOP * run.budget and payload.get("provider") == run.paid:
+            a_step = bool(payload.get("input") or payload.get("output"))  # not a runtime's cost-only report at its end
+            if before >= usage_guard.HARD_STOP * run.budget and payload.get("provider") == run.paid and a_step:
                 # The model was told to write its answer at the budget and kept going (a runtime that runs its own
                 # loop): the run stops here rather than use the plan up. The step that crossed the line is not the one
                 # stopped (it may have been the answer): the one after it is.
@@ -925,6 +933,7 @@ class RunManager:
     def _left(self, run: ActiveRun) -> float:
         """Seconds this run's model may still work: its time limit, less what an Eco run keeps for the answer's writer."""
         reserve = float(getattr(self.agent(run), "reserve_s", 0)) if run.kind == "ask" else 0.0
+        reserve = min(reserve, self.settings.run_timeout_s / 4)  # a short time limit still leaves most of it for the data
         return self.settings.run_timeout_s - reserve - (time.monotonic() - run.started)
 
     def _publish(self, run: ActiveRun, kind: str, payload: dict[str, Any]) -> None:
@@ -1639,4 +1648,7 @@ class RunManager:
         self._publish(run, "run_finished", {"status": "succeeded", "report_id": report_id, "answer": answer,
                                             "data_mode": data_mode, "check_status": check_status,
                                             "check_summary": check_summary, "warnings": run.warnings,
-                                            "evidence_ids": evidence_ids, "stats": run.stats, "usage": run.usage})
+                                            "evidence_ids": evidence_ids, "stats": run.stats, "usage": run.usage,
+                                            # Whose words the answer is: in Eco, the lead's, or Gemini's when it asked
+                                            # the person, made a presentation, or the lead could not write.
+                                            "written_by": self.who(run)})

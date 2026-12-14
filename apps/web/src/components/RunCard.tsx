@@ -129,9 +129,12 @@ function AnsweredBy({run}: {run: RunView}) {
   const total = usageTotal(run);
   const lines = usageWords(run);
   const label = run.eco ? `Eco · ${run.eco.lead.name} + ${run.eco.worker.name}` : `${run.modelName}${run.model && run.model !== 'default' ? ` · ${run.model}` : ''}`;
-  const about = run.eco
-    ? `Eco: ${run.eco.lead.name} (${run.eco.lead.model}) planned and wrote the answer; ${run.eco.worker.name} (${run.eco.worker.model}) gathered the data.`
-    : `Answered by ${run.runtimeLabel || label} under your own account.`;
+  const lead = run.eco ? `${run.eco.lead.name} (${run.eco.lead.model})` : '';
+  const worker = run.eco ? `${run.eco.worker.name} (${run.eco.worker.model})` : '';
+  const about = !run.eco ? `Answered by ${run.runtimeLabel || label} under your own account.`
+    : !run.writtenBy ? `Eco: ${lead} plans and writes the answer; ${worker} gathers the data.`
+    : run.writtenBy === run.eco.lead.name ? `Eco: ${lead} planned and wrote the answer; ${worker} gathered the data.`
+    : `Eco: ${lead} planned; ${worker} gathered the data and wrote this message.`;
   return (
     <Hint text={<span className="block space-y-1"><span className="block">{about}</span>{lines.map(line => <span key={line} className="block">{line}</span>)}</span>}>
       <span tabIndex={0} data-testid="run-model" data-eco={run.eco ? 'true' : undefined}

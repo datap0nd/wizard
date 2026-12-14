@@ -22,6 +22,7 @@ in Eco they run on Gemini alone. A presentation is planned by the lead and made 
 Gemini asks the person a question, its question is the answer."""
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -41,6 +42,8 @@ FINDINGS_CHARS = 40_000
 PLAN_WORDS = 200
 PLAN_CHARS = 6_000
 REWRITES = 2  # times the answer is written again for a note the person sent while it was being written
+ANSWER_MARGIN_S = 15  # the answer's writer is stopped this long before the run's own time limit
+MIN_ANSWER_S = 20
 
 PLAN_INSTRUCTIONS = f"""You plan a data question for Wizard, an analyst app inside a company. Another model (Gemini) will carry out your plan with Wizard's read-only tools and report what it finds back to you; you then write the person's answer. You have no tools in this step and you have not seen any data.
 
@@ -217,9 +220,9 @@ class EcoRuntime:
                 payload = {**payload, "model": lead.model, "worker_model": payload.get("model")}
             await emit(kind, payload)
 
-        if request.kind != "ask":
+        if request.kind != "ask":  # Gemini's run from start to end, and recorded as Gemini's
             await emit("model_turn", {"phase": "gather", "by": worker.name, "model": worker.model, "alone": True})
-            await worker.run(request, from_worker, tools, cancelled)
+            await worker.run(request, emit, tools, cancelled)
             return
         await emit("model_turn", {"phase": "plan", "by": lead.name, "model": lead.model})
         plan = (await lead.think(request, PLAN_INSTRUCTIONS, f"{request.prompt}\n\n{tools_block(tools)}", emit, cancelled,
@@ -241,8 +244,19 @@ class EcoRuntime:
         await emit("model_turn", {"phase": "answer", "by": lead.name, "model": lead.model})
         instructions = system_prompt() + ANSWER_NOTE
         text = answer_input(request, plan, handed, worker.name)
+
+        async def write(words: str) -> None:
+            """The answer, within the time the run has left: a lead that is slow or kept waiting does not take the
+            gathered work down with the run's time limit."""
+            left = getattr(tools, "seconds_left", None)
+            limit = max(MIN_ANSWER_S, left() - ANSWER_MARGIN_S) if left else None
+            try:
+                await asyncio.wait_for(lead.think(request, instructions, words, emit, cancelled, part="answer"), limit)
+            except TimeoutError:
+                raise AgentFailure("timeout", f"{lead.name} did not finish writing in the time this run had left") from None
+
         try:
-            await lead.think(request, instructions, text, emit, cancelled, part="answer")
+            await write(text)
             for _ in range(REWRITES):
                 if not tools.steers_waiting():
                     break
@@ -252,14 +266,15 @@ class EcoRuntime:
                 text += ("\n\n<note_from_the_person_while_you_wrote>\n" + "\n\n".join(notes) + "\n</note_from_the_person_"
                          "while_you_wrote>\nWrite the answer again with this note in mind. No more data can be gathered in "
                          "this run: if the note needs more, say what to ask next.")
-                await lead.think(request, instructions, text, emit, cancelled, part="answer")
+                await write(text)
         except AgentFailure as failure:
-            if failure.code in ("cancelled", "usage_guard") or failure.code.endswith("signin_required"):
-                raise
+            if failure.code in ("cancelled", "usage_guard") or failure.code.endswith("signin_required") or not findings.strip():
+                raise  # nothing of Gemini's to show in its place: the failure is said as it is
             # The data is gathered and the lead cannot write: Gemini's findings stand as the answer, and the page says so.
             log.warning("run %s: %s could not write the Eco answer (%s: %s)", request.run_id, lead.name, failure.code,
                         failure.message)
             await emit("eco_answer_failed", {"by": lead.name, "code": failure.code})
+            await emit("model_turn", {"phase": "findings", "by": worker.name, "model": worker.model})
             await emit("text_delta", {"text": findings, "delta": True})
             await emit("warning", {"message": f"{lead.name} could not write the final answer ({failure.message.rstrip('.')}). "
                                               f"What {worker.name} found is shown instead."})

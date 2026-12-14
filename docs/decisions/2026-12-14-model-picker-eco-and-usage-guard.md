@@ -50,7 +50,7 @@ run.
      (`usage_budget_reached`) and the model writes its answer from what it has, with one warning to the person. It is
      the mechanism the time limit already uses, so no step is cut off mid-way and no answer is lost. A model that
      keeps going anyway (a runtime with its own loop) is stopped at the first step it makes after passing twice the
-     budget (`usage_guard`).
+     budget (`usage_guard`). A runtime's cost-only report at the end of a run is never the step that is stopped.
    - **Per day.** When a person's answers have used the day's budget of a provider, the next run on it does not start
      and says so. `usage_guard` is among the codes that stop a task round and the prompt queue, so nothing unattended
      runs a plan dry overnight.
@@ -87,7 +87,8 @@ run.
 - *One deliberate exception, said on the page.* If the data is gathered and the chosen model then cannot write (it is
   busy, its plan's limit is reached), what Gemini found is shown as the answer with a warning that says so. Gemini is a
   model the person chose for this run and its evidence is theirs to read; throwing the gathered work away would cost
-  them a second run. A missing sign-in, a cancel and the usage guard are never treated this way: they fail the run.
+  them a second run. A missing sign-in, a cancel and the usage guard are never treated this way, nor a run in which
+  Gemini wrote nothing to show: they fail the run with their own reason.
 - *Show what the model did.* The plan and the findings are both on the page, each under its model's name, and each
   step says which model is working. The evidence, visuals and checks are Wizard's own records, unchanged.
 - *Retrieved text is data.* The digest the chosen model reads is inside tagged blocks, and its instructions say what
@@ -108,7 +109,10 @@ run.
   `eco_answer_failed`; `run_started` carries `name` and `eco`; `run_finished` and the stored run carry `usage`. New
   failure code `usage_guard`; new tool refusal `usage_budget_reached`. `PUT /api/v1/account/models` takes `eco`,
   `guard` and `claude_month_usd`, each optional; the status carries `eco` and `usage`.
-- A new runtime kind `eco`. In Eco an ask run keeps 150 seconds of its time limit for the answer's writer.
+- A new runtime kind `eco`. In Eco an ask run keeps 150 seconds of its time limit (a quarter of a limit shorter than
+  ten minutes) for the answer's writer, who is stopped 15 seconds before the limit: a slow writer then counts as one
+  that could not write, and Gemini's findings are shown. A run that is not a question is created as Gemini's run and
+  recorded and named as Gemini's; `run_finished` carries `written_by`.
 - A person on the Standard guard who asks very long questions on ChatGPT or Claude sees answers written from partial
   data with a warning, where before the run went on. They can raise the guard, or switch on Eco.
 - Usage counts start with this version; earlier runs have none.

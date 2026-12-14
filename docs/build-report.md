@@ -35,11 +35,15 @@ initial plan and the reasoning" ([decision](decisions/2026-12-14-model-picker-ec
   the models status carries `eco` and `usage`; bootstrap `runtime.name`. Events `model_usage`, `model_turn`,
   `eco_answer_failed`; `note` may carry `role` and `by`.
 - **Fixed on the way**: the question box kept the height of a long hint after a run ended.
+- **Found in review before release and fixed**: Claude Code's cost-only report after an answer could stop a finished
+  run; an Eco check, brief or task was named and recorded as the lead's (it is now created as Gemini's run); a slow
+  lead could run into the time limit and lose the gathered work (it is now stopped 15 s before, and the findings
+  shown); the 150 s kept for the answer left nothing of a short time limit (now at most a quarter of it).
 - **Measured** (why usage blows up): each step resends about 3,500 tokens of instructions, about 20,000 tokens of
   tool declarations and the whole conversation with every result (one result: up to 400,000 bytes); up to 150 tool
   calls a run.
-- **Tests**: `tests/unit/test_usage_guard.py` (10), `tests/unit/test_eco.py` (20), additions to the ChatGPT, Claude
-  API and Claude Code unit tests, `tests/integration/test_eco_and_usage.py` (8), a real-Claude-Code test of the
+- **Tests**: `tests/unit/test_usage_guard.py` (10), `tests/unit/test_eco.py` (22), additions to the ChatGPT, Claude
+  API and Claude Code unit tests, `tests/integration/test_eco_and_usage.py` (12), a real-Claude-Code test of the
   tool-less step and the budget (`claude_code` layer), `ModelPicker.test.tsx` (9), `eco.test.tsx` (6).
 - **Not verified live**: no Eco run and no usage count under a real ChatGPT or Claude sign-in (none in the build
   environment); ChatGPT's plan-window header names come from the Codex source; the weighted unit follows list-price

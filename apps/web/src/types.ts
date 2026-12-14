@@ -725,6 +725,8 @@ export interface RunView {
   /** Who is working now in an Eco run. */
   turn: {phase: 'plan' | 'gather' | 'answer'; by: string; model?: string; alone?: boolean} | null;
   /** What the run's model steps used, by provider. */
+  /** Whose words a finished answer is (in Eco: the lead's, or Gemini's when it asked the person or the lead could not write). */
+  writtenBy: string | null;
   usage: Record<string, UsageTotals & {budget?: number | null}>;
   timeline: TimelineItem[];
   streamText: string;

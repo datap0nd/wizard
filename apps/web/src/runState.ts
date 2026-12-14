@@ -12,7 +12,7 @@ export const TERMINAL = new Set(['run_finished', 'run_failed']);
 
 export function emptyRun(id: string, conversationId: string, question: string, kind: RunKind = 'ask'): RunView {
   return {id, conversationId, kind, question, status: 'queued', runtime: 'replay', runtimeLabel: '', model: '', modelName: null,
-    eco: null, turn: null, usage: {}, timeline: [],
+    eco: null, turn: null, writtenBy: null, usage: {}, timeline: [],
     streamText: '', answer: null, visuals: [], evidence: [], check: null, checkStatus: 'NOT_CHECKED', checkSummary: null,
     dataMode: null, reportId: null, error: null, warnings: [], lastSeq: 0, attachments: [], schedules: [],
     systems: null, steers: [], systemRequests: [], questions: [], storylines: [], decks: [], output: 'analysis', signIn: null,
@@ -100,6 +100,7 @@ export function applyEvent(run: RunView, event: RunEvent): RunView {
       return {...next, status: 'succeeded', streamText: '', turn: null, answer: String(p.answer ?? ''), reportId: p.report_id, dataMode: p.data_mode,
         checkStatus: p.check_status ?? 'NOT_CHECKED', checkSummary: p.check_summary ?? null,
         warnings: Array.from(new Set([...next.warnings, ...(p.warnings ?? [])])), finishedAt: event.ts,
+        writtenBy: p.written_by ? String(p.written_by) : next.writtenBy,
         // The run's own totals: a run opened again later has no model_usage events to add up.
         usage: p.usage && typeof p.usage === 'object' && Object.keys(p.usage).length ? p.usage : next.usage};
     case 'run_failed':

@@ -15,7 +15,7 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from tests.helpers import HEADERS, ask, login, make_settings
+from tests.helpers import HEADERS, ask, login, make_settings, wait_run
 from tests.integration.test_model_providers import ACCESS, jwt, provider, sign_in_with_chatgpt
 
 from wizard_agent import eco, openai_oauth
@@ -261,6 +261,70 @@ def test_a_model_that_keeps_going_past_twice_its_budget_is_stopped(tmp_path):
     assert runaway.steps == 4, "300k, 600k, 900k (over twice 400k: the step that crossed is kept), stopped at the next"
     assert "Used of ChatGPT" in of(run, "run_failed")[0]["details"]
     assert "usage_guard" in runs.CANNOT_RUN, "a task round or a prompt queue stops there instead of trying the next item"
+
+
+def test_a_runtimes_cost_only_report_never_stops_a_finished_answer(tmp_path):
+    """Claude Code reports a run's cost after its answer: that report is not a step to stop (found in review)."""
+    class Costed(Gemini):
+        kind = "claude-code"
+        name = "Claude"
+
+        async def run(self, request, emit, tools, cancelled) -> None:
+            for _ in range(3):  # 300k, 600k, 900k: the answer's own step crossed twice the budget
+                await emit("model_usage", {"provider": "claude-code", "model": self.model, "input": 300_000, "cached": 0, "output": 0})
+            await emit("text_delta", {"text": ANSWER, "delta": True})
+            await emit("model_usage", {"provider": "claude-code", "model": self.model, "input": 0, "cached": 0, "output": 0,
+                                       "cost_usd": 3.6})
+
+    app = create_app(make_settings(tmp_path, WIZARD_USAGE_GUARD="careful"), runtime=Costed())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        login(client, "u-ceo")
+        run = ask(client, QUESTION)
+        assert run["status"] == "succeeded", (run.get("error_code"), run.get("error_message"))
+        assert run["answer"] == ANSWER
+        used = run["stats"]["usage"]["claude-code"]
+        assert used["steps"] == 3 and used["cost_usd"] == 3.6
+        assert client.get("/api/v1/account/models").json()["usage"]["month"]["claude-code"]["cost_usd"] == 3.6
+
+
+def test_in_eco_a_check_is_geminis_run_and_is_named_as_geminis(wizard):
+    client, app, chatgpt, gemini = wizard
+    with_chatgpt_and_google(client, app)
+    assert choose(client, eco=True).status_code == 200
+    answered = ask(client, QUESTION)
+    assert answered["status"] == "succeeded" and of(answered, "run_finished")[0]["written_by"] == "ChatGPT"
+    asked = len(chatgpt.requests)
+    started = client.post(f"/api/v1/runs/{answered['id']}/check", headers=HEADERS)
+    assert started.status_code == 200, started.text
+    check = wait_run(client, started.json()["run_id"])
+    assert check["kind"] == "check" and check["runtime"] == "code-assist" and check["model"] == "gemini-scripted"
+    assert check["runtime_label"] == "Gemini · gemini-scripted"
+    first = of(check, "run_started")[0]
+    assert first["name"] == "Gemini" and first["eco"] is None, "ChatGPT made no request: the page does not say it did"
+    assert len(chatgpt.requests) == asked and gemini.requests[-1].kind == "check"
+    assert "<eco_mode>" not in gemini.requests[-1].prompt
+
+
+def test_in_eco_the_page_says_when_the_words_are_geminis(wizard):
+    client, app, chatgpt, _ = wizard
+    with_chatgpt_and_google(client, app)
+    assert choose(client, eco=True).status_code == 200
+    chatgpt.fail_answer = True
+    run = ask(client, QUESTION)
+    assert run["status"] == "succeeded" and of(run, "run_finished")[0]["written_by"] == "Gemini"
+
+
+def test_a_short_time_limit_still_leaves_gemini_most_of_it_in_eco(tmp_path):
+    chatgpt, gemini = ChatGPT(), Gemini()
+    app = create_app(make_settings(tmp_path, WIZARD_RUN_TIMEOUT_S="180"), runtime=gemini,  # type: ignore[arg-type]
+                     chatgpt_transport=httpx.MockTransport(chatgpt))
+    with TestClient(app) as client:
+        login(client, "u-ceo")
+        with_chatgpt_and_google(client, app)
+        assert choose(client, eco=True).status_code == 200
+        run = ask(client, QUESTION)  # with the whole 150 s kept back, every tool call would be refused as out of time
+        assert run["status"] == "succeeded", (run.get("error_code"), run.get("error_message"))
+        assert [f["ok"] for f in of(run, "tool_finished")] == [True] and run["answer"] == ANSWER
 
 
 def test_a_days_budget_stops_the_next_run_before_it_asks_the_model(wizard):

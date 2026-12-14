@@ -85,8 +85,9 @@ describe('an Eco run on the page', () => {
     expect(usageTotal(run)).toBe(25_000 + 800 + 60_000 + 900);
     expect(usageWords(run)).toEqual(['ChatGPT gpt-6.2-sol: 25k tokens read, 800 written, 2 steps',
       'Gemini gemini-3.8-flash: 60k tokens read (40k from its cache), 900 written, 1 step']);
-    run = applyEvent(run, ev('run_finished', {answer: 'Egypt led [E1].', warnings: []}));
+    run = applyEvent(run, ev('run_finished', {answer: 'Egypt led [E1].', warnings: [], written_by: 'ChatGPT'}));
     expect(run.turn).toBeNull();
+    expect(run.writtenBy).toBe('ChatGPT');  // or Gemini, when it asked the person or the lead could not write
     card(run);
     const chip = screen.getByTestId('run-model');
     expect(chip.dataset.eco).toBe('true');

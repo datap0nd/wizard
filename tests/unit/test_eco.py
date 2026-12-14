@@ -255,11 +255,12 @@ def test_when_the_lead_cannot_write_gemini_findings_are_shown_and_the_page_says_
     lead, worker, bridge = Lead(), Worker(), Bridge()
     lead.fail["answer"] = AgentFailure("model_quota", "ChatGPT's limit is reached.")
     events = run(EcoRuntime(lead, worker), bridge)
-    tail = events[-3:]
+    tail = events[-4:]
     assert tail[0] == ("eco_answer_failed", {"by": "ChatGPT", "code": "model_quota"})
-    assert tail[1] == ("text_delta", {"text": "Egypt 1.5M spend [E1]; Saudi 0.9M [E1].", "delta": True})
-    assert tail[2][0] == "warning"
-    assert tail[2][1]["message"] == ("ChatGPT could not write the final answer (ChatGPT's limit is reached). "
+    assert tail[1] == ("model_turn", {"phase": "findings", "by": "Gemini", "model": "gemini-3-pro"}), "the words are Gemini's"
+    assert tail[2] == ("text_delta", {"text": "Egypt 1.5M spend [E1]; Saudi 0.9M [E1].", "delta": True})
+    assert tail[3][0] == "warning"
+    assert tail[3][1]["message"] == ("ChatGPT could not write the final answer (ChatGPT's limit is reached). "
                                      "What Gemini found is shown instead.")
 
 
@@ -304,3 +305,32 @@ def test_both_sign_ins_are_needed_and_the_missing_one_is_said():
     assert asyncio.run(runtime.readiness(home, "a@b"))["code"] == "chatgpt_signin_required", "the lead's first"
     assert asyncio.run(runtime.title(home, "u", "r1", "q")) == "Spend by market", "a chat's name is Gemini's small work"
     assert runtime.reserve_s == 150 and runtime.steering is True
+
+
+def test_a_lead_that_fails_with_nothing_gathered_to_show_fails_the_run_with_its_own_reason():
+    lead, worker, bridge = Lead(), Worker(""), Bridge()
+    lead.fail["answer"] = AgentFailure("model_quota", "ChatGPT's limit is reached.")
+    with pytest.raises(AgentFailure) as failed:
+        run(EcoRuntime(lead, worker), bridge)
+    assert failed.value.code == "model_quota", "not an empty answer under ChatGPT's name"
+
+
+def test_a_lead_that_is_slow_to_write_does_not_take_the_gathered_work_down_with_the_time_limit(monkeypatch):
+    monkeypatch.setattr(eco, "MIN_ANSWER_S", 0.05)
+    lead, worker, bridge = Lead(), Worker(), Bridge()
+    bridge.seconds_left = lambda: 0.0  # the run's time is all but used when Gemini hands over
+    waited: list[str] = []
+
+    async def slow(request, instructions, text, emit, cancelled, *, part, effort=None, stream=True) -> str:
+        if part == "plan":
+            return "Read NERP."
+        waited.append(part)
+        await asyncio.sleep(30)
+        return "never"
+
+    lead.think = slow
+    events = run(EcoRuntime(lead, worker), bridge)
+    assert waited == ["answer"]
+    assert ("eco_answer_failed", {"by": "ChatGPT", "code": "timeout"}) in events
+    assert events[-2] == ("text_delta", {"text": "Egypt 1.5M spend [E1]; Saudi 0.9M [E1].", "delta": True})
+    assert "did not finish writing in the time this run had left" in events[-1][1]["message"]
