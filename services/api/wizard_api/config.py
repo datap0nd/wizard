@@ -87,6 +87,8 @@ class Settings:
     claude_code: str | None = None  # WIZARD_CLAUDE_CODE: the claude program, when it is not where its installers put it
     # WIZARD_CODEX_CLIENT_VERSION: the Codex version named when asking OpenAI for an account's models (None: built in).
     codex_client_version: str | None = None
+    # How careful the usage guard is for a person who has not chosen (usage.py): careful, standard, generous or off.
+    usage_guard: str = "standard"
     claude_models: tuple[str, ...] = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
     gemini_cli_js: str | None = None
     node: str | None = None
@@ -282,6 +284,9 @@ def load_settings(env: dict[str, str] | None = None, env_file: Path | None = Non
     settings.codex_client_version = get("WIZARD_CODEX_CLIENT_VERSION")
     if settings.codex_client_version and not re.fullmatch(r"\d+\.\d+\.\d+", settings.codex_client_version):
         raise ConfigError("WIZARD_CODEX_CLIENT_VERSION must be a version like 0.166.0")
+    settings.usage_guard = (get("WIZARD_USAGE_GUARD", "standard") or "standard").strip().lower()
+    if settings.usage_guard not in ("careful", "standard", "generous", "off"):
+        raise ConfigError("WIZARD_USAGE_GUARD must be careful, standard, generous or off")
     settings.gemini_cli_js = get("WIZARD_GEMINI_CLI_JS")
     settings.node = get("WIZARD_NODE")
     settings.gemini_fake_responses = get("WIZARD_GEMINI_FAKE_RESPONSES")

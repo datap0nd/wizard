@@ -7,6 +7,7 @@ Two programs stand in for a signed-in Claude Code talking to Anthropic, and neit
   API on a loopback port with a dummy key. Skipped (reported, not passed) when it is not installed."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -22,6 +23,8 @@ import uvicorn
 from tests.claude_code_fakes import DUMMY_KEY, ScriptedMessages, write_stub
 from tests.helpers import free_port, make_settings
 
+from wizard_agent.claude_code import ClaudeCodeConfig, ClaudeCodeRuntime
+from wizard_agent.runtime import AgentFailure, AgentRequest
 from wizard_api.app import create_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -193,3 +196,47 @@ def test_the_real_claude_code_offers_only_wizards_tools_and_calls_them_through_m
     diagnostic = next(e["payload"] for e in run["events"] if e["type"] == "diagnostic")
     assert diagnostic["outcome"] == "ok" and diagnostic["exit_code"] == 0 and "Claude Code" in diagnostic["setup"]["cli"]
     assert "WIZARD_RUN_TOKEN" not in json.dumps(diagnostic)
+
+
+@pytest.mark.claude_code
+@pytest.mark.skipif(real_cli() is None, reason="BLOCKED: Claude Code is not installed "
+                    "(npm --prefix .tools install @anthropic-ai/claude-code, or set WIZARD_TEST_CLAUDE_CODE)")
+def test_the_real_claude_code_writes_an_eco_step_with_no_tool_at_all_and_stops_at_its_budget(tmp_path):
+    """An Eco run's plan and answer, and the person's monthly budget, as the real program does them (14 Dec 2026)."""
+    def think(model: ScriptedMessages, budget: float | None) -> tuple[Any, list[tuple[str, dict]]]:
+        runtime = ClaudeCodeRuntime(ClaudeCodeConfig(cli=real_cli(), extra_env=model.env(), timeout_s=120, model="opus"))
+        request = AgentRequest(run_id="run_1", user_id="local-owner", user_email="owner@wizard.test", user_home=tmp_path / "home",
+                               prompt="q", question="q", kind="ask", budget_usd=budget)
+        events: list[tuple[str, dict]] = []
+
+        async def emit(kind: str, payload: dict) -> None:
+            events.append((kind, payload))
+
+        try:
+            return asyncio.run(runtime.think(request, "You plan for Wizard.", "The request and the tool names.", emit,
+                                             lambda: False, part="plan", effort="medium", stream=False)), events
+        except AgentFailure as failure:
+            return failure, events
+        finally:
+            model.close()
+
+    model = ScriptedMessages([[{"type": "text", "text": "Read NERP first, then reconcile."}]])
+    text, events = think(model, None)
+    assert text == "Read NERP first, then reconcile."
+    first = model.requests[0]
+    assert not first.get("tools"), "no tool is declared: not Wizard's, not Claude Code's own"
+    assert "You plan for Wizard." in json.dumps(first["system"]) and first["output_config"]["effort"] == "medium"
+    assert "The request and the tool names." in json.dumps(first["messages"])
+    assert model.headers[0].get("x-api-key") == DUMMY_KEY, "the stand-in key, to the stand-in model only"
+    used = [payload for kind, payload in events if kind == "model_usage"]
+    assert used[0] == {"provider": "claude-code", "model": "claude-opus-5-5", "input": 100, "cached": 0, "output": 30}
+    assert used[-1]["input"] == 0 and used[-1]["cost_usd"] > 0, "each request counted once; the run adds what it cost"
+    assert "text_delta" not in [kind for kind, _ in events]
+
+    # A budget smaller than one request costs: the program stops itself and says so; the answer it wrote is kept.
+    model = ScriptedMessages([[{"type": "text", "text": "Read NERP first."}]], input_tokens=9_000_000)
+    text, events = think(model, 0.01)
+    assert text == "Read NERP first.", text
+    assert [payload["message"] for kind, payload in events if kind == "warning"] == [
+        "This answer used up what was left of the monthly Claude budget you set (about $0.01)."]
+    assert [payload for kind, payload in events if kind == "model_usage"][-1]["cost_usd"] > 1

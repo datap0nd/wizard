@@ -3,7 +3,8 @@ import type {OrderEntry, OrderSource} from './sourceOrder';
 export type DataMode = 'SYNTHETIC' | 'DATED_APPROVED_SNAPSHOT' | 'LIVE' | 'LIVE_VERIFIED' | 'USER_PROVIDED';
 export type CheckStatus = 'CHECKED' | 'NOT_CHECKED' | 'DISCREPANCY';
 export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
-export type RuntimeKind = 'gemini-cli' | 'code-assist' | 'replay' | 'chatgpt' | 'claude' | 'claude-code';
+/** eco: the person's ChatGPT or Claude plans and writes the answer; Gemini gathers the data in between. */
+export type RuntimeKind = 'gemini-cli' | 'code-assist' | 'replay' | 'chatgpt' | 'claude' | 'claude-code' | 'eco';
 /** claude-code: the person's own installed Claude Code (how a Claude plan answers). claude: an Anthropic API key. */
 export type ProviderId = 'gemini' | 'chatgpt' | 'claude-code' | 'claude';
 export interface ModelOption { id: string; name: string }
@@ -46,12 +47,39 @@ export interface ModelProvider {
   models_source?: 'account' | 'built-in';
 }
 
+/** Eco for this person: `on` when they switched it on and their model is ChatGPT or Claude; `reason` says why it
+ *  cannot be used now (Gemini answers, or no Google account is linked). */
+export interface EcoState { on: boolean; wanted: boolean; available: boolean; reason: string | null; worker?: {name: string; model: string} }
+
+export type GuardLevel = 'careful' | 'standard' | 'generous' | 'off';
+
+/** Tokens a provider's model read and wrote. `units`: the guard's count (cached input a tenth, output five times). */
+export interface UsageTotals { input: number; cached: number; output: number; units: number; steps: number; cost_usd?: number;
+  model?: string | null; /** Today's share of the day's budget (0-1), where the guard has one. */ of_day?: number | null }
+
+/** A plan's own usage window, as the provider says it (ChatGPT: the 5-hour and weekly windows). */
+export interface PlanWindow { used_percent: number; window_minutes?: number; reset_at?: number }
+
+/** What answers have used, and the person's usage guard. */
+export interface UsageSummary {
+  guard: GuardLevel;
+  default: GuardLevel;
+  levels: {id: GuardLevel; name: string; answer: number | null; day: number | null; about: string}[];
+  today: Record<string, UsageTotals>;
+  month: Record<string, {cost_usd: number; units: number}>;
+  /** The monthly budget the person set for Claude Code, in dollars. */
+  claude_month_usd: number | null;
+  limits: Record<string, {primary?: PlanWindow; secondary?: PlanWindow; at?: number}>;
+}
+
 export interface ModelAccounts {
   /** False in replay mode: one runtime, nothing to choose. */
   enabled: boolean;
   provider: ProviderId;
   model: string;
   providers: ModelProvider[];
+  eco?: EcoState;
+  usage?: UsageSummary;
 }
 
 export interface QuotaBucket {
@@ -81,6 +109,8 @@ export interface Bootstrap {
   identity?: Identity;
   /** steering: a note reaches Gemini while it works (otherwise a note stops the run and asks again). */
   runtime?: {kind: RuntimeKind; label: string; model: string; ready: boolean; reason: string | null; steering?: boolean;
+    /** Whose model answers, as the page names it: Gemini, ChatGPT or Claude. */
+    name?: string;
     /** Why it is not ready, when a sign-in is missing: gemini_signin_required, chatgpt_signin_required... */
     code?: string | null};
   gemini_account?: GeminiAccount;
@@ -469,6 +499,9 @@ export interface TimelineItem {
   /** steer: a note the person sent while Wizard worked. */
   kind: 'tool' | 'note' | 'warning' | 'status' | 'steer';
   label: string;
+  /** A note of an Eco run: the plan its lead model wrote, or what Gemini found for it. `by`: who wrote it. */
+  role?: 'plan' | 'findings';
+  by?: string;
   state?: 'running' | 'ok' | 'error';
   name?: string;
   category?: string;
@@ -685,6 +718,16 @@ export interface RunView {
   runtime: RuntimeKind;
   runtimeLabel: string;
   model: string;
+  /** Whose model answers this run (Gemini, ChatGPT, Claude); null for a run from before Wizard recorded it. */
+  modelName: string | null;
+  /** An Eco run: who plans and writes, and who gathers. */
+  eco: {lead: {name: string; model: string}; worker: {name: string; model: string}} | null;
+  /** Who is working now in an Eco run. */
+  turn: {phase: 'plan' | 'gather' | 'answer'; by: string; model?: string; alone?: boolean} | null;
+  /** What the run's model steps used, by provider. */
+  /** Whose words a finished answer is (in Eco: the lead's, or Gemini's when it asked the person or the lead could not write). */
+  writtenBy: string | null;
+  usage: Record<string, UsageTotals & {budget?: number | null}>;
   timeline: TimelineItem[];
   streamText: string;
   answer: string | null;

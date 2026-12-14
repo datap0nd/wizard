@@ -3861,12 +3861,19 @@
       "ModelChoiceBody": {
         "properties": {
           "provider": {
-            "type": "string",
-            "enum": [
-              "gemini",
-              "chatgpt",
-              "claude-code",
-              "claude"
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "gemini",
+                  "chatgpt",
+                  "claude-code",
+                  "claude"
+                ]
+              },
+              {
+                "type": "null"
+              }
             ],
             "title": "Provider"
           },
@@ -3882,14 +3889,53 @@
               }
             ],
             "title": "Model"
+          },
+          "eco": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eco"
+          },
+          "guard": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "careful",
+                  "standard",
+                  "generous",
+                  "off"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Guard"
+          },
+          "claude_month_usd": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 100000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claude Month Usd"
           }
         },
         "additionalProperties": false,
         "type": "object",
-        "required": [
-          "provider"
-        ],
-        "title": "ModelChoiceBody"
+        "title": "ModelChoiceBody",
+        "description": "What answers a person's questions. Each part is optional, so the model menu changes one thing at a time: the\nprovider and its model; Eco (their ChatGPT or Claude plans and writes, Gemini gathers); how careful the usage guard\nis; and a monthly budget in dollars for Claude Code (0 clears it)."
       },
       "PastedCodeBody": {
         "properties": {

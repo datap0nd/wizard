@@ -3,6 +3,7 @@ import {api} from '@/api';
 import {Dialog, DialogContent} from './ui/dialog';
 import {GeminiLink} from './GeminiLink';
 import {ModelChooser, ProviderSignIn} from './ModelAccounts';
+import {UsageSettings} from './UsageSettings';
 import {RememberedNotes} from './RememberedNotes';
 import type {Bootstrap, GeminiAccount, ModelAccounts} from '@/types';
 
@@ -30,6 +31,7 @@ export function AccountDialog({open, boot, onClose, onChanged, onModels}: {open:
               <p className="mt-1 text-ink-2">Answers come from: {runtime?.label}. {runtime?.reason}</p>
               <ModelChooser models={models} onChanged={onModels} />
             </section>)}
+          {models?.enabled && <UsageSettings models={models} onChanged={onModels} />}
           <section className="rounded-xl border border-line p-4">
             <h3 className="font-semibold">Gemini</h3>
             {!models?.enabled && <p className="mt-1 text-ink-2">Runtime: {runtime?.label}. {runtime?.reason}</p>}

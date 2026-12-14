@@ -387,3 +387,82 @@ def test_a_taken_port_means_the_address_is_pasted_instead():
         return started
 
     assert asyncio.run(scenario()) is False
+
+
+# What each step used (the usage guard), and the two tool-less requests of an Eco run -------------------------------------
+def spent(input_tokens: int, cached: int, output_tokens: int) -> dict:
+    return {"type": "response.completed", "response": {"usage": {
+        "input_tokens": input_tokens, "input_tokens_details": {"cached_tokens": cached}, "output_tokens": output_tokens}}}
+
+
+def test_every_step_reports_what_it_used(tmp_path):
+    """The owner (14 Dec 2026): "How can we prevent blowing up usage?" Wizard can only limit what it can count."""
+    fake = FakeOpenAI([[*called("nerp_run_report", {"report_id": "r"}), spent(21_000, 0, 150)],
+                       [*said("Egypt led."), spent(24_000, 20_480, 300)]])
+    runtime, request, _ = make(tmp_path, fake)
+    events = run(runtime, request, Bridge())
+    used = [payload for kind, payload in events if kind == "model_usage"]
+    assert used == [{"provider": "chatgpt", "model": "gpt-5.5", "input": 21_000, "cached": 0, "output": 150},
+                    {"provider": "chatgpt", "model": "gpt-5.5", "input": 24_000, "cached": 20_480, "output": 300}]
+
+
+def test_the_plans_own_windows_are_read_from_the_response_headers(tmp_path):
+    headers = {"content-type": "text/event-stream", "x-codex-primary-used-percent": "41.5",
+               "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": "1797300000",
+               "x-codex-secondary-used-percent": "12", "x-codex-secondary-window-minutes": "10080"}
+    text = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in [*said("Egypt led."), done()])
+    fake = FakeOpenAI([httpx.Response(200, text=text, headers=headers)])
+    runtime, request, _ = make(tmp_path, fake)
+    used = [payload for kind, payload in run(runtime, request, Bridge()) if kind == "model_usage"]
+    assert used[0]["limits"] == {"primary": {"used_percent": 41.5, "window_minutes": 300, "reset_at": 1797300000},
+                                 "secondary": {"used_percent": 12.0, "window_minutes": 10080}}
+    assert chatgpt.plan_limits({}) == {} and chatgpt.plan_limits({"x-codex-primary-used-percent": "soon"}) == {}
+    assert chatgpt.plan_limits({"x-codex-primary-used-percent": "-3", "x-codex-primary-reset-at": "later"}) == {
+        "primary": {"used_percent": 0.0}}
+
+
+def think(runtime: ChatGPTRuntime, request: AgentRequest, **how) -> tuple[str, list[tuple[str, dict]]]:
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    text = asyncio.run(runtime.think(request, "You plan.", "The request and the tools.", emit, lambda: False, **how))
+    return text, events
+
+
+def test_a_plan_is_one_request_without_tools_under_the_persons_sign_in(tmp_path):
+    fake = FakeOpenAI([[*said("Read NERP first."), spent(4_000, 0, 120)]])
+    runtime, request, _ = make(tmp_path, fake)
+    text, events = think(runtime, request, part="plan", effort="medium", stream=False)
+    assert text == "Read NERP first."
+    body = fake.requests[0]
+    assert body["instructions"] == "You plan." and not body.get("tools") and body["reasoning"]["effort"] == "medium"
+    assert body["input"] == [{"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "The request and the tools."}]}]
+    assert body["prompt_cache_key"] == "run_1-plan" and fake.headers[0]["session_id"] == "run_1-plan"
+    assert fake.headers[0]["authorization"] == f"Bearer {ACCESS}" and fake.headers[0]["chatgpt-account-id"] == "acct-1"
+    assert [kind for kind, _ in events] == ["model_usage"], "a plan is not streamed to the page as an answer"
+    assert events[0][1]["input"] == 4_000 and events[0][1]["output"] == 120
+
+
+def test_the_final_answer_streams_and_an_empty_one_is_asked_for_again_then_fails(tmp_path):
+    fake = FakeOpenAI([[*said("Egypt led [E1]."), done()]])
+    runtime, request, _ = make(tmp_path, fake)
+    text, events = think(runtime, request, part="answer")
+    assert text == "Egypt led [E1]." and ("text_delta", {"text": "Egypt led [E1].", "delta": True}) in events
+
+    fake = FakeOpenAI([[done()], [done()]])
+    runtime, request, _ = make(tmp_path, fake)
+    with pytest.raises(AgentFailure) as failed:
+        think(runtime, request, part="answer")
+    assert failed.value.code == "empty_answer" and "for the answer" in failed.value.message and len(fake.requests) == 2
+
+
+def test_thinking_without_a_sign_in_is_a_sign_in_failure(tmp_path):
+    fake = FakeOpenAI([])
+    runtime, request, box = make(tmp_path, fake)
+    ChatGPTRuntime.token_path(request.user_home).unlink()
+    with pytest.raises(AgentFailure) as failed:
+        think(runtime, request, part="plan")
+    assert failed.value.code == "chatgpt_signin_required" and fake.requests == []

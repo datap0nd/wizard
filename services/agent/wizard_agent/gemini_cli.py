@@ -29,7 +29,7 @@ from typing import Any
 
 from . import outbound
 from .prompting import system_prompt
-from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge, redact
+from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge, model_usage, redact
 from .stream_json import map_event, parse_line
 
 PROMPT_FLAG_TEXT = "Respond to the request above as Wizard."
@@ -132,6 +132,7 @@ def classify(message: str) -> tuple[str, str]:
 
 class GeminiCliRuntime:
     kind: RuntimeKind = "gemini-cli"
+    name = "Gemini"
     steering = False  # the prompt goes in once over stdin: a note stops the run and asks again
 
     def __init__(self, config: GeminiCliConfig):
@@ -345,7 +346,11 @@ class GeminiCliRuntime:
                 kill_tree(proc.pid)
         ok = bool(result and result.get("status") == "success")
         if ok:
-            await emit("agent_stats", {"stats": (result or {}).get("stats") or {}, "exit_code": proc.returncode})
+            stats = (result or {}).get("stats") or {}
+            await emit("agent_stats", {"stats": stats, "exit_code": proc.returncode})
+            if isinstance(stats, dict) and stats.get("input_tokens"):  # the CLI reports a run's tokens once, at its end
+                await emit("model_usage", model_usage("gemini", self.model, int(stats.get("input_tokens") or 0),
+                                                      int(stats.get("cached") or 0), int(stats.get("output_tokens") or 0)))
         result_error = (result or {}).get("error")
         detail = " ".join(filter(None, [*errors, json.dumps(result_error) if isinstance(result_error, dict) else str(result_error or ""),
                                         *list(stdout_other)[-8:], *list(stderr_tail)[-30:]]))

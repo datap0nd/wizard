@@ -1,9 +1,11 @@
 import {memo, useContext, useEffect, useMemo, useState} from 'react';
-import {AlertTriangle, CalendarClock, ChevronDown, Copy, ExternalLink, Flag, Info, Layers, Link2, ListTree, Mail, Presentation, RotateCcw, ShieldCheck, Square} from 'lucide-react';
+import {AlertTriangle, CalendarClock, ChevronDown, Copy, ExternalLink, Flag, Info, Layers, Leaf, Link2, ListTree, Mail, Presentation, RotateCcw, ShieldCheck, Sparkles, Square} from 'lucide-react';
 import {placedVisuals} from '@/citations';
 import {sourceCount, sourceGroups} from '@/sources';
 import {clock, duration} from '@/format';
 import {errorDetails, shownDecks} from '@/runState';
+import {cn} from '@/lib/utils';
+import {shortCount, usageTotal, usageWords} from '@/models';
 import {Button} from './ui/button';
 import {DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger, Hint} from './ui/menu';
 import {ActivityTimeline} from './ActivityTimeline';
@@ -120,6 +122,31 @@ function ErrorDetails({run}: {run: RunView}) {
   </>;
 }
 
+/** Whose model answered (or is answering), and what its steps used: the tokens each provider's model read and wrote. A
+ *  recorded transcript has its own badge; a run from before Wizard recorded the model's name shows nothing. */
+function AnsweredBy({run}: {run: RunView}) {
+  if (run.runtime === 'replay' || !run.modelName) return null;
+  const total = usageTotal(run);
+  const lines = usageWords(run);
+  const label = run.eco ? `Eco · ${run.eco.lead.name} + ${run.eco.worker.name}` : `${run.modelName}${run.model && run.model !== 'default' ? ` · ${run.model}` : ''}`;
+  const lead = run.eco ? `${run.eco.lead.name} (${run.eco.lead.model})` : '';
+  const worker = run.eco ? `${run.eco.worker.name} (${run.eco.worker.model})` : '';
+  const about = !run.eco ? `Answered by ${run.runtimeLabel || label} under your own account.`
+    : !run.writtenBy ? `Eco: ${lead} plans and writes the answer; ${worker} gathers the data.`
+    : run.writtenBy === run.eco.lead.name ? `Eco: ${lead} planned and wrote the answer; ${worker} gathered the data.`
+    : `Eco: ${lead} planned; ${worker} gathered the data and wrote this message.`;
+  return (
+    <Hint text={<span className="block space-y-1"><span className="block">{about}</span>{lines.map(line => <span key={line} className="block">{line}</span>)}</span>}>
+      <span tabIndex={0} data-testid="run-model" data-eco={run.eco ? 'true' : undefined}
+        className={cn('inline-flex max-w-full items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[11.5px] font-medium leading-5',
+          run.eco ? 'border-ok-line bg-ok-soft text-ok' : 'border-line bg-canvas text-ink-2')}>
+        {run.eco ? <Leaf className="size-3.5 shrink-0" /> : <Sparkles className="size-3.5 shrink-0" />}<span className="truncate">{label}</span>
+        {total > 0 && <span className="shrink-0 font-normal opacity-80" data-testid="run-usage">· {shortCount(total)} tokens</span>}
+      </span>
+    </Hint>
+  );
+}
+
 export const RunCard = memo(function RunCard({run, onEvidence, onCheck, onCancel, onRetry, onFeedback, onEmail, onRecurring, onSchedule,
   canRecur = false, latest = true, busy, onPresentation}: Props) {
   const running = run.status === 'running' || run.status === 'queued';
@@ -141,6 +168,7 @@ export const RunCard = memo(function RunCard({run, onEvidence, onCheck, onCancel
         {(run.dataMode || run.status === 'succeeded') && <DataModeBadge mode={run.dataMode} />}
         {run.status === 'succeeded' && run.kind === 'ask' && <CheckBadge status={run.checkStatus} />}
         {run.systems && <OnlySystems ids={run.systems} />}
+        <AnsweredBy run={run} />
         {running ? <Elapsed since={run.createdAt} /> : took && <span className="ml-auto text-xs text-ink-3">{took}</span>}
       </header>
       <div className="space-y-4 px-5 py-4 sm:px-6">
@@ -181,7 +209,7 @@ export const RunCard = memo(function RunCard({run, onEvidence, onCheck, onCancel
       <footer className="no-print flex flex-wrap items-center gap-1.5 border-t border-line px-5 py-2.5 sm:px-6" data-testid="run-actions">
         {running && <Button variant="outline" size="sm" onClick={() => onCancel(run)}><Square />Stop</Button>}
         {run.status === 'succeeded' && run.kind === 'ask' && run.evidence.length > 0 && (
-          <Hint text="Ask Gemini to recompute the figures in this answer from the cited evidence and correct or qualify anything that does not match.">
+          <Hint text="Ask Wizard to recompute the figures in this answer from the cited evidence and correct or qualify anything that does not match.">
             <Button variant="outline" size="sm" onClick={() => onCheck(run)} disabled={busy} data-testid="check-my-data"><ShieldCheck />Check my data</Button>
           </Hint>
         )}

@@ -25,7 +25,7 @@ describe('evidence drawer', () => {
     expect(screen.getAllByTestId('data-mode').map(b => b.textContent)).toEqual(['Live', 'Live']);
     expect(screen.getByTestId('source-name').textContent).toBe('bi_reporting.sell_in_amt_mv');
     expect(screen.getByText('SA')).toBeTruthy();
-    expect(screen.getByText('A live query Gemini wrote')).toBeTruthy();
+    expect(screen.getByText('A live query Wizard wrote')).toBeTruthy();
     expect(screen.queryByText('no filters')).toBeNull();
   });
 

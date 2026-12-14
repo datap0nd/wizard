@@ -26,7 +26,7 @@ export function CheckBadge({status, className}: {status: CheckStatus; className?
 
 export function RuntimeBadge({kind, label}: {kind: RuntimeKind; label: string}) {
   const replay = kind === 'replay';
-  return <Hint text={replay ? 'Recorded transcript over synthetic data. Not a live Gemini model.' : `Answered by ${label} under your own Gemini account.`}>
+  return <Hint text={replay ? 'Recorded transcript over synthetic data. Not a live Gemini model.' : `Answered by ${label} under your own account.`}>
     <span tabIndex={0} className={cn(base, replay ? 'border-warn-line bg-warn-soft text-warn' : 'border-line bg-canvas text-ink-2')} data-testid="runtime" data-kind={kind}>
       {replay ? <PlayCircle /> : <Sparkles />}{replay ? 'REPLAY · not a live model' : label}
     </span>

@@ -11,6 +11,10 @@ person's sign-in, and no other provider of their own, answers instead.
   plan (Enterprise, Team, Max, Pro) answers: Wizard holds no Claude sign-in. Only for the person at their own PC.
 - Claude is the person's own Anthropic API key (wizard_agent.claude), for organisations with API usage.
 
+Eco (wizard_agent.eco) is a way to use ChatGPT or Claude sparingly: the person's chosen model plans a question and
+writes its answer, and Gemini, under their own Google sign-in, does the data work in between. It is the person's
+choice, off until they switch it on, and needs both sign-ins: a missing one fails the run and says which.
+
 In replay mode there is one runtime and nothing to choose. A company that allows only some of them says so in
 WIZARD_MODEL_PROVIDERS."""
 from __future__ import annotations
@@ -22,12 +26,14 @@ from typing import Any
 from wizard_agent.chatgpt import ChatGPTRuntime
 from wizard_agent.claude import ClaudeRuntime
 from wizard_agent.claude_code import ClaudeCodeConfig, ClaudeCodeRuntime
+from wizard_agent.eco import EcoRuntime
 from wizard_agent.runtime import AgentRuntime
 from wizard_agent.secret_box import SecretBox
 
 from . import __version__
 from .config import MODEL_ID, Settings
 from .store import Store
+from .usage import UsageGuard
 
 NAMES = {"gemini": "Gemini", "chatgpt": "ChatGPT", "claude-code": "Claude Code", "claude": "Claude API"}
 
@@ -41,8 +47,10 @@ class Providers:
                  gemini_for: Callable[[str], AgentRuntime] | None, gemini_linked: Callable[[str], bool], *,
                  at_own_pc: Callable[[str], bool] | None = None, shim: list[str] | None = None,
                  chatgpt_transport: Any = None,
-                 claude_transport: Any = None, claude_code_env: dict[str, str] | None = None):
+                 claude_transport: Any = None, claude_code_env: dict[str, str] | None = None,
+                 guard: UsageGuard | None = None):
         self.settings, self.store, self.secret_box = settings, store, secret_box
+        self.guard = guard or UsageGuard(store, settings.usage_guard)
         self.gemini = gemini
         # Builds the configured Gemini runtime for another of its models; None when the runtime was handed in whole (a
         # test's own), which then answers with its one model.
@@ -57,6 +65,7 @@ class Providers:
         self._transports = {"chatgpt": chatgpt_transport, "claude": claude_transport}
         self._claude_code_env = claude_code_env or {}
         self._runtimes: dict[tuple[str, str], AgentRuntime] = {("gemini", gemini.model): gemini}
+        self._ecos: dict[tuple[str, str, str], EcoRuntime] = {}
 
     def offered_to(self, user_id: str) -> tuple[str, ...]:
         """The providers this person may use here."""
@@ -167,9 +176,50 @@ class Providers:
         if chosen == provider:
             self.store.save_model_choice(user_id, None, models)
 
+    def eco(self, user_id: str) -> dict[str, Any]:
+        """Eco for this person: whether they switched it on, whether it applies to the model they chose, and if it
+        cannot be used now, why."""
+        if not self.enabled:
+            return {"on": False, "wanted": False, "available": False, "reason": "Replay mode has one recorded model."}
+        provider, _ = self.choice(user_id)
+        wanted = bool(self.guard.options(user_id).get("eco"))
+        reason = None
+        if provider == "gemini":
+            reason = "Eco is for ChatGPT and Claude. Gemini already does all the work when it answers."
+        elif not self.gemini_linked(user_id):
+            reason = "Link your Google account first: in Eco, Gemini gathers the data."
+        _, kept = self.store.model_choice(user_id)
+        return {"on": wanted and provider != "gemini", "wanted": wanted, "available": reason is None, "reason": reason,
+                "worker": {"name": "Gemini", "model": self._model("gemini", user_id, kept)}}
+
+    def options(self, user_id: str, *, eco: bool | None = None, guard: str | None = None,
+                claude_month_usd: float | None = None) -> None:
+        """The person's Eco switch, usage guard and monthly Claude budget (0 clears it)."""
+        if not self.enabled:
+            raise UnknownChoice("Replay mode has nothing to choose.")
+        if eco:
+            state = self.eco(user_id)
+            if not state["available"]:
+                raise UnknownChoice(str(state["reason"]))
+        try:
+            self.guard.choose(user_id, eco=eco, guard=guard, claude_month_usd=claude_month_usd or None,
+                              clear_month=claude_month_usd is not None and claude_month_usd <= 0)
+        except ValueError as error:
+            raise UnknownChoice(str(error)) from None
+
     def runtime_for(self, user_id: str) -> AgentRuntime:
         provider, model = self.choice(user_id)
-        return self.runtime(provider, model)
+        runtime = self.runtime(provider, model)
+        if provider == "gemini" or not self.guard.options(user_id).get("eco"):
+            return runtime
+        # Eco: the chosen model plans and writes; Gemini, on the person's own Gemini model, gathers. A Google sign-in
+        # that is missing is said by the run (EcoRuntime.readiness); nothing else gathers instead.
+        _, kept = self.store.model_choice(user_id)
+        worker = self.runtime("gemini", self._model("gemini", user_id, kept))
+        key = (provider, model, worker.model)
+        if key not in self._ecos:
+            self._ecos[key] = EcoRuntime(runtime, worker)  # type: ignore[arg-type]
+        return self._ecos[key]
 
     async def refresh(self, user_id: str, fresh: bool = False, *, models: bool = True) -> None:
         """Brings what the page shows up to date with the providers themselves: the ChatGPT account's own model list
@@ -214,4 +264,5 @@ class Providers:
                 offered = [*offered, {"id": mine, "name": mine}]  # an id of the person's own typing
             entry.update(models=offered, model=mine, custom=name != "gemini")
             listed.append(entry)
-        return {"enabled": self.enabled, "provider": provider, "model": model, "providers": listed}
+        return {"enabled": self.enabled, "provider": provider, "model": model, "providers": listed,
+                "eco": self.eco(user_id), "usage": self.guard.summary(user_id)}

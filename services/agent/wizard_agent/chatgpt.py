@@ -25,7 +25,7 @@ import httpx
 
 from . import openai_oauth, outbound
 from .prompting import TITLE_PROMPT, clean_title, system_prompt
-from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge
+from .runtime import AgentFailure, AgentRequest, Emit, RuntimeKind, ToolBridge, model_usage
 from .secret_box import SecretBox
 
 API_BASE = "https://chatgpt.com/backend-api/codex"
@@ -72,6 +72,7 @@ class Reply:
     text: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     ended: str = ""  # "completed", "incomplete: <reason>", or "" when the stream stopped without saying
+    limits: dict[str, Any] = field(default_factory=dict)  # the plan's own usage windows, as the response's headers say
 
     @property
     def empty(self) -> bool:
@@ -103,6 +104,25 @@ def kept_item(item: dict[str, Any]) -> dict[str, Any] | None:
         return {"type": "function_call", "call_id": item.get("call_id"), "name": item.get("name"),
                 "arguments": item.get("arguments") or "{}"}
     return None
+
+
+def plan_limits(headers: Any) -> dict[str, Any]:
+    """How much of the person's ChatGPT plan is used, as the service says in each response's headers (the ones Codex
+    CLI reads: x-codex-primary-used-percent, -window-minutes, -reset-at, and the same for secondary). Empty when the
+    service sends none: the numbers are shown to the person, never needed to answer."""
+    windows = {}
+    for name in ("primary", "secondary"):
+        try:
+            used = float(headers.get(f"x-codex-{name}-used-percent", ""))
+        except (TypeError, ValueError):
+            continue
+        window: dict[str, Any] = {"used_percent": round(max(0.0, used), 1)}
+        for key, header in (("window_minutes", f"x-codex-{name}-window-minutes"), ("reset_at", f"x-codex-{name}-reset-at")):
+            raw = str(headers.get(header, "") or "")
+            if raw.isdigit():
+                window[key] = int(raw)
+        windows[name] = window
+    return windows
 
 
 def error_words(status: int, body: str) -> tuple[str, str, float | None]:
@@ -141,6 +161,7 @@ def retry_delay(hint: float | None, attempt: int) -> float:
 
 class ChatGPTRuntime:
     kind: RuntimeKind = "chatgpt"
+    name = "ChatGPT"
     steering = True  # Wizard runs the loop, so a note joins the conversation before the next step
 
     def __init__(self, model: str, secret_box: SecretBox, thinking: str = "high", api_base: str = API_BASE,
@@ -250,10 +271,10 @@ class ChatGPTRuntime:
                 "OpenAI-Beta": "responses=experimental", "Accept": "text/event-stream", "session_id": session}
 
     def _body(self, session: str, items: list[dict[str, Any]], tools: list[dict[str, Any]], final_note: str = "",
-              effort: str | None = None) -> dict[str, Any]:
+              effort: str | None = None, instructions: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.model, "store": False, "stream": True,
-            "instructions": system_prompt() + IDENTITY_NOTE + (f"\n\n{final_note}" if final_note else ""),
+            "instructions": (instructions or system_prompt() + IDENTITY_NOTE) + (f"\n\n{final_note}" if final_note else ""),
             "input": items, "include": ["reasoning.encrypted_content"], "prompt_cache_key": session,
             "reasoning": {"effort": effort or self.effort, "summary": "auto"}, "text": {"verbosity": "medium"}}
         if tools:
@@ -287,6 +308,7 @@ class ChatGPTRuntime:
                         message.lower() else "")
                 raise AgentFailure("model_error", f"ChatGPT did not accept the request ({response.status_code})." + hint,
                                    said)
+            reply.limits = plan_limits(response.headers)
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
                     continue
@@ -340,9 +362,10 @@ class ChatGPTRuntime:
         waited for (not shown: the log and Error details keep it), up to MAX_RETRIES tries."""
         refreshed = False
         for attempt in range(MAX_RETRIES):
-            body = self._body(state.request.run_id, items, state.tools, state.final_note)
+            session = state.session or state.request.run_id
+            body = self._body(session, items, state.tools, state.final_note, state.effort, state.instructions)
             try:
-                result = await self._request(http, state.tokens, state.request.run_id, body, emit)
+                result = await self._request(http, state.tokens, session, body, emit)
             except _Unauthorized as error:
                 if refreshed:
                     raise AgentFailure(SIGNIN_CODE, "ChatGPT no longer accepts your sign-in. Sign in with ChatGPT again.",
@@ -385,6 +408,38 @@ class ChatGPTRuntime:
             raise AgentFailure("network_error", outbound.explain(error, self.api_base, self.proxy),
                                {"Network error": f"{type(error).__name__}: {error}"[:1000]}) from None
 
+    async def _spent(self, reply: Reply, emit: Emit) -> None:
+        """What one step cost, for the page and Wizard's usage guard (ChatGPT counts cached input inside input)."""
+        usage = reply.usage
+        cached = (usage.get("input_tokens_details") or {}).get("cached_tokens") if isinstance(
+            usage.get("input_tokens_details"), dict) else 0
+        await emit("model_usage", model_usage("chatgpt", self.model, int(usage.get("input_tokens") or 0), int(cached or 0),
+                                              int(usage.get("output_tokens") or 0), limits=reply.limits or None))
+
+    async def think(self, request: AgentRequest, instructions: str, text: str, emit: Emit, cancelled: Any, *,
+                    part: str, effort: str | None = None, stream: bool = True) -> str:
+        """One answer without tools, under the person's own sign-in: the plan or the final answer of an Eco run."""
+        async def quiet(kind: str, payload: dict[str, Any]) -> None:
+            if stream or kind != "text_delta":
+                await emit(kind, payload)
+        try:
+            async with self._http() as http:
+                state = _Run(request, await self._tokens_for(http, request.user_home), [],
+                             session=f"{request.run_id}-{part}", instructions=instructions, effort=effort)
+                items = [user_item(text)]
+                reply = await self._step(http, state, items, quiet)
+                await self._spent(reply, emit)
+                if reply.empty and not cancelled():  # asked once more, as in a run
+                    reply = await self._step(http, state, items, quiet)
+                    await self._spent(reply, emit)
+        except httpx.HTTPError as error:
+            raise AgentFailure("network_error", outbound.explain(error, self.api_base, self.proxy),
+                               {"Network error": f"{type(error).__name__}: {error}"[:1000]}) from None
+        if not reply.text.strip():
+            raise AgentFailure("empty_answer", f"ChatGPT sent back nothing for the {part}.",
+                               {"How the turn ended": reply.ended or "the stream stopped without saying", "Model": self.model})
+        return reply.text.strip()
+
     async def _run(self, request: AgentRequest, emit: Emit, tools: ToolBridge, cancelled: Any) -> None:
         async with self._http() as http:
             state = _Run(request, await self._tokens_for(http, request.user_home), function_tools(tools))
@@ -409,6 +464,7 @@ class ChatGPTRuntime:
                     await emit("status", {"message": "Writing the answer with what Wizard has found"})
                 began = time.monotonic()
                 reply = await self._step(http, state, items, emit)
+                await self._spent(reply, emit)
                 tries = 1
                 while reply.empty:
                     if cancelled():
@@ -421,6 +477,7 @@ class ChatGPTRuntime:
                     log.warning("run %s step %d: a turn with neither text nor a tool call (%s)", request.run_id, step,
                                 reply.ended or "stream cut off")
                     reply, tries = await self._step(http, state, items, emit), tries + 1
+                    await self._spent(reply, emit)
                 tools.step_took(time.monotonic() - began)
                 totals["input_tokens"] += int(reply.usage.get("input_tokens") or 0)
                 totals["output_tokens"] += int(reply.usage.get("output_tokens") or 0)
@@ -464,6 +521,9 @@ class _Run:
     tokens: openai_oauth.Tokens
     tools: list[dict[str, Any]]
     final_note: str = ""  # why the answer is due: from then on the steps may not call tools
+    session: str = ""  # the cache key and session id of the requests; the run's id unless it is a part of an Eco run
+    instructions: str | None = None  # in place of Wizard's system prompt (an Eco run's plan)
+    effort: str | None = None
 
 
 class _Unauthorized(Exception):

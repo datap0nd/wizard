@@ -1,7 +1,7 @@
 import type {BrainLive, BrainMap} from './brain';
 import type {CasePreview, CasePublished, SiteStatus} from './cases';
 import type {SavedExport} from './visualEnv';
-import type {Attachment, Bootstrap, Cadence, ConversationSummary, Evidence, GeminiAccount, GeminiQuota, LocalFile, Memory, ModelAccounts, Output, PortalCheck, PortalMapView, PortalStatus, PromptQueue, PromptSeparator, ProviderId, RecurringList, Report, RunRecord, SavedFile, Schedule, SettingsImported, SettingsSaved, SettingsTest, SettingsTestResult, SettingsView, SourceCatalog, SourceSummary, Steer, SteerReason, TasksView, UpdateInfo} from './types';
+import type {GuardLevel, Attachment, Bootstrap, Cadence, ConversationSummary, Evidence, GeminiAccount, GeminiQuota, LocalFile, Memory, ModelAccounts, Output, PortalCheck, PortalMapView, PortalStatus, PromptQueue, PromptSeparator, ProviderId, RecurringList, Report, RunRecord, SavedFile, Schedule, SettingsImported, SettingsSaved, SettingsTest, SettingsTestResult, SettingsView, SourceCatalog, SourceSummary, Steer, SteerReason, TasksView, UpdateInfo} from './types';
 
 /** What a note to Wizard did: reached the running answer (steer), or became the next question (follow_up). */
 export interface SteerResult {
@@ -119,6 +119,9 @@ export const api = {
   /** fresh: ask the providers again now (the ChatGPT account's model list, whether Claude Code is signed in). */
   models: (fresh = false) => request<ModelAccounts>(`/api/v1/account/models${fresh ? '?fresh=true' : ''}`),
   chooseModel: (provider: ProviderId, model?: string) => request<ModelAccounts>('/api/v1/account/models', {method: 'PUT', body: {provider, model}}),
+  /** Eco, the usage guard, and a monthly budget for Claude Code in dollars (0 clears it): each is optional. */
+  modelOptions: (options: {eco?: boolean; guard?: GuardLevel; claude_month_usd?: number}) =>
+    request<ModelAccounts>('/api/v1/account/models', {method: 'PUT', body: options}),
   providerLinkStart: (provider: 'chatgpt') =>
     request<{authorize_url: string; state: string; instructions: string; listening?: boolean}>(`/api/v1/account/${provider}/link`, {body: {}}),
   providerLinkComplete: (provider: 'chatgpt', state: string, code: string) =>

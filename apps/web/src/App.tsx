@@ -29,7 +29,7 @@ import {autoSystems, choosable, conversationChoice, conversationOutput, withFile
 import {wizardAnimation} from './wizard';
 import type {Attachment, Bootstrap, Cadence, ConversationSummary, EvidenceSummary, GeminiAccount, LocalFile, ModelAccounts, Output, PortalSignInState, RunEvent, RunView, Schedule, SteerReason,
   SystemRequest, TimelineItem} from './types';
-import {needsSignIn} from './models';
+import {ModelNameContext, needsSignIn} from './models';
 
 /** Make a PowerPoint under an analysis: the follow-up that turns it into a presentation (Gemini asks the storyline first). */
 const PRESENTATION_REQUEST = 'Turn this analysis into a PowerPoint presentation.';
@@ -384,7 +384,7 @@ export function App({compact = false}: {compact?: boolean}) {
   const blocked = runtime.ready ? null : runtime.reason ?? 'The model is not available.';
   const title = conversations.find(c => c.id === currentId)?.title ?? (compact ? 'Ask Wizard' : 'New analysis');
   const conversation = (empty: React.ReactNode) => (
-    <SystemsContext.Provider value={boot.systems ?? []}><SteerContext.Provider value={steerActions}>
+    <ModelNameContext.Provider value={runtime.name ?? 'Gemini'}><SystemsContext.Provider value={boot.systems ?? []}><SteerContext.Provider value={steerActions}>
       <Conversation runs={runs} busy={busy} empty={empty}
         onEvidence={(run, id) => setDrawer({items: id ? allEvidence : run.evidence, focus: id})}
         onCheck={run => void check(run)} onCancel={run => void api.cancel(run.id)} onRetry={run => void ask(run.question, run.systems)}
@@ -392,13 +392,14 @@ export function App({compact = false}: {compact?: boolean}) {
         onEmail={run => void email(run)} onRecurring={(run, cadence) => void recurring(run, cadence)}
         onSchedule={(run, schedule, action) => void decide(run, schedule, action)} canRecur={!!boot.metronome?.enabled}
         onPresentation={() => { setOutput('presentation'); void ask(PRESENTATION_REQUEST, chosen, 'presentation'); }} />
-    </SteerContext.Provider></SystemsContext.Provider>
+    </SteerContext.Provider></SystemsContext.Provider></ModelNameContext.Provider>
   );
   const composer = (
     <div className={compact ? 'border-t border-line bg-canvas px-3 pb-2 pt-2.5' : 'border-t border-line bg-canvas px-4 pb-3 pt-3 md:px-6'}>
       {notice && <p className="mx-auto mb-2 max-w-[820px] rounded-lg bg-surface px-3 py-2 text-[13px] text-ink-2" role="status">{notice}</p>}
       <Composer busy={busy} draft={draft} onDraftChange={setDraft} onSubmit={question => ask(question)} disabledReason={blocked} focusSignal={focusTick}
         placeholder={compact ? 'Ask Wizard anything' : undefined} systems={available} chosen={chosen} onChoose={choose} output={output} onOutput={setOutput}
+        models={boot.models} onModels={modelsChanged} onAccount={() => setAccountOpen(true)}
         steer={working ? {live: !!runtime.steering, onSteer: async text => { if (await steerRun(working.id, {text})) setDraft(''); }} : null}
         files={files} onFiles={addFiles} onRemoveFile={removeFile} onLocal={boot.attachments?.from_this_pc ? () => setLocalOpen(true) : undefined} />
     </div>

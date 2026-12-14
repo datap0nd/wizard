@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS oauth_pending(state TEXT PRIMARY KEY, user_id TEXT NO
 CREATE TABLE IF NOT EXISTS provider_links(user_id TEXT NOT NULL, provider TEXT NOT NULL, account TEXT, detail TEXT,
   linked_at TEXT, method TEXT, PRIMARY KEY(user_id, provider));
 CREATE TABLE IF NOT EXISTS model_choices(user_id TEXT PRIMARY KEY, provider TEXT, models TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS model_usage(user_id TEXT NOT NULL, day TEXT NOT NULL, provider TEXT NOT NULL,
+  input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0, steps INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id, day, provider));
 CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, run_id TEXT, user_id TEXT,
   category TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, conversation_id TEXT, run_id TEXT,
@@ -65,7 +68,7 @@ CREATE TABLE IF NOT EXISTS site_cases(id TEXT PRIMARY KEY, conversation_id TEXT 
   title TEXT, takeaway TEXT, runs TEXT, published_at TEXT, commit_sha TEXT, url TEXT);
 """
 # Columns added after a database was first created. Nullable, so an older release still reads and writes the table.
-ADDED_COLUMNS = {"runs": {"systems": "TEXT", "output": "TEXT"}}
+ADDED_COLUMNS = {"runs": {"systems": "TEXT", "output": "TEXT"}, "model_choices": {"options": "TEXT"}}
 MAX_MEMORIES = 50
 
 
@@ -373,8 +376,34 @@ class Store:
         return rows[0]["provider"], {str(k): str(v) for k, v in models.items()} if isinstance(models, dict) else {}
 
     def save_model_choice(self, user_id: str, provider: str | None, models: dict[str, str]) -> None:
-        self._x("INSERT OR REPLACE INTO model_choices(user_id,provider,models) VALUES(?,?,?)",
-                (user_id, provider, json.dumps(models)))
+        self._x("INSERT INTO model_choices(user_id,provider,models) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
+                "provider=excluded.provider, models=excluded.models", (user_id, provider, json.dumps(models)))
+
+    def model_options(self, user_id: str) -> dict[str, Any]:
+        """What else the person chose about their model: Eco, their usage guard, a monthly budget."""
+        rows = self._q("SELECT options FROM model_choices WHERE user_id=?", (user_id,))
+        try:
+            options = json.loads(rows[0]["options"] or "{}") if rows else {}
+        except ValueError:
+            options = {}
+        return options if isinstance(options, dict) else {}
+
+    def save_model_options(self, user_id: str, options: dict[str, Any]) -> None:
+        self._x("INSERT INTO model_choices(user_id,options) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET "
+                "options=excluded.options", (user_id, json.dumps(options)))
+
+    # What each person's answers used of each provider, by day ---------------------------------------------------------
+    def add_model_usage(self, user_id: str, day: str, provider: str, input_tokens: int, cached: int, output: int,
+                        cost_usd: float = 0.0) -> None:
+        self._x("INSERT INTO model_usage(user_id,day,provider,input,cached,output,cost_usd,steps) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id,day,provider) DO UPDATE SET input=input+excluded.input, cached=cached+excluded.cached, "
+                "output=output+excluded.output, cost_usd=cost_usd+excluded.cost_usd, steps=steps+excluded.steps",
+                (user_id, day, provider, input_tokens, cached, output, cost_usd, 1 if input_tokens or output else 0))
+
+    def model_usage(self, user_id: str, since_day: str) -> list[dict[str, Any]]:
+        """The person's usage per provider and day, from `since_day` (YYYY-MM-DD) on."""
+        return [dict(r) for r in self._q("SELECT day,provider,input,cached,output,cost_usd,steps FROM model_usage "
+                                         "WHERE user_id=? AND day>=? ORDER BY day", (user_id, since_day))]
 
     # Attached files ----------------------------------------------------------------------------------------------------
     def add_attachment(self, row: dict[str, Any]) -> None:

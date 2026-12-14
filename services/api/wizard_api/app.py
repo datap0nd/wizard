@@ -251,8 +251,14 @@ class ApiKeyBody(Body):
 
 
 class ModelChoiceBody(Body):
-    provider: Literal["gemini", "chatgpt", "claude-code", "claude"]
+    """What answers a person's questions. Each part is optional, so the model menu changes one thing at a time: the
+    provider and its model; Eco (their ChatGPT or Claude plans and writes, Gemini gathers); how careful the usage guard
+    is; and a monthly budget in dollars for Claude Code (0 clears it)."""
+    provider: Literal["gemini", "chatgpt", "claude-code", "claude"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=100)
+    eco: bool | None = None
+    guard: Literal["careful", "standard", "generous", "off"] | None = None
+    claude_month_usd: float | None = Field(default=None, ge=0, le=100_000)
 
 
 class LinkRefused(Exception):
@@ -419,6 +425,7 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
                           claude_transport=claude_transport, claude_code_env=claude_code_env)
     manager = RunManager(settings, store, registry, services, runtime)
     manager.pick = lambda identity: providers.runtime_for(identity.id)
+    manager.usage = providers.guard  # what answers use of ChatGPT and Claude, and each person's limits
     manager.task_board = task_board
     task_queues = TaskQueues(task_board, manager, store, services.task_files)  # a queue the last process left running is interrupted
     prompt_queues = PromptQueues(settings.data_dir, manager, store,  # so is a prompt queue
@@ -628,7 +635,7 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
                 "developer_mode": editable and developer_mode.is_on(settings.data_dir),
                 "identity": {"id": identity.id, "name": identity.name, "email": identity.email, "role": identity.role},
                 "runtime": {"kind": answers.kind, "label": answers.label(), "model": answers.model,
-                            "steering": answers.steering, **readiness},
+                            "name": getattr(answers, "name", "Gemini"), "steering": answers.steering, **readiness},
                 "gemini_account": await account_status(identity), "models": providers.status(identity.id),
                 "data_modes": modes,
                 "attachments": {"from_this_pc": manager.attachments.local_enabled(), "max_mb": settings.max_attachment_mb},
@@ -1472,12 +1479,19 @@ def create_app(settings: Settings | None = None, runtime: AgentRuntime | None = 
     @app.put("/api/v1/account/models")
     def choose_model(request: Request, body: ModelChoiceBody) -> dict[str, Any]:
         identity = me(request)
+        if body.model is not None and body.provider is None:
+            raise HTTPException(400, "Say which provider the model is for.")
         try:
-            providers.choose(identity.id, body.provider, body.model)
+            if body.provider is not None:
+                providers.choose(identity.id, body.provider, body.model)
+            if body.eco is not None or body.guard is not None or body.claude_month_usd is not None:
+                providers.options(identity.id, eco=body.eco, guard=body.guard, claude_month_usd=body.claude_month_usd)
         except UnknownChoice as error:
             raise HTTPException(400, str(error)) from None
         provider, model = providers.choice(identity.id)
-        store.audit(identity.id, "model:choose", detail={"provider": provider, "model": model})
+        store.audit(identity.id, "model:choose", detail={"provider": provider, "model": model,
+                                                         "eco": providers.eco(identity.id)["on"],
+                                                         "guard": providers.guard.level(identity.id).id})
         return providers.status(identity.id)
 
     chatgpt_waiting: dict[str, str] = {}  # sign-ins the listener may finish: state -> who started it

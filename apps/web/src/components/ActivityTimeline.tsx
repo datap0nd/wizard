@@ -2,6 +2,7 @@ import {useState} from 'react';
 import {AlertTriangle, BookOpen, Calculator, ChartColumn, CheckCircle2, ChevronDown, Clock3, Database, Globe, Loader2, MessageSquareText, Search, ShieldCheck, UserRound, XCircle} from 'lucide-react';
 import {clock, spoken} from '@/format';
 import {cn} from '@/lib/utils';
+import {useModelName, workingWords} from '@/models';
 import type {RunView, TimelineItem} from '@/types';
 import {PortalSignIn} from './PortalSignIn';
 import {NotThis} from './Steering';
@@ -50,6 +51,7 @@ function Timing({item, startedAt}: {item: TimelineItem; startedAt: string | null
  *  Not chain of thought, and nothing is invented to look busy. */
 export function ActivityTimeline({run, onEvidence}: {run: RunView; onEvidence: (id: string) => void}) {
   const running = run.status === 'running' || run.status === 'queued';
+  const who = useModelName(run);
   const [open, setOpen] = useState<boolean | null>(null);
   const expanded = open ?? false;  // the systems stage above shows the run live; this is the step-by-step record
   const tools = run.timeline.filter(t => t.kind === 'tool');
@@ -72,7 +74,10 @@ export function ActivityTimeline({run, onEvidence}: {run: RunView; onEvidence: (
               <span className="mt-0.5 shrink-0 text-ink-3 [&_svg]:size-4">{icon(item)}</span>
               <div className="min-w-0 flex-1">
                 <div className={cn('flex flex-wrap items-center gap-1.5', item.kind === 'note' ? 'italic text-ink-2' : 'text-ink')}>
-                  <span className="break-words">{item.kind === 'steer' ? `You: ${item.label}` : item.label}</span>{stateIcon(item)}
+                  <span className="whitespace-pre-wrap break-words">{item.kind === 'steer' ? `You: ${item.label}`
+                    : item.role === 'plan' ? <><strong className="not-italic text-ink" data-testid="eco-plan">{item.by ?? 'The model'}’s plan: </strong>{item.label}</>
+                    : item.role === 'findings' ? <><strong className="not-italic text-ink" data-testid="eco-findings">What {item.by ?? 'Gemini'} found: </strong>{item.label}</>
+                    : item.label}</span>{stateIcon(item)}
                   {item.evidence && <button type="button" onClick={() => onEvidence(item.evidence!.id)} className="rounded bg-accent-soft px-1.5 text-[11px] font-semibold text-accent hover:bg-accent-line/60">{item.evidence.id}</button>}
                 </div>
                 {item.summary && <p className={cn('text-xs', item.state === 'error' ? 'text-danger' : 'text-ink-3')}>{item.summary}</p>}
@@ -84,7 +89,7 @@ export function ActivityTimeline({run, onEvidence}: {run: RunView; onEvidence: (
               <Timing item={item} startedAt={run.startedAt} />
             </li>
           ))}
-          {running && <li className="flex items-center gap-2 text-[13px] text-ink-3"><span className="inline-flex gap-1" aria-hidden="true"><i className="size-1.5 animate-pulse rounded-full bg-ink-3" /><i className="size-1.5 animate-pulse rounded-full bg-ink-3 [animation-delay:150ms]" /><i className="size-1.5 animate-pulse rounded-full bg-ink-3 [animation-delay:300ms]" /></span>Gemini is deciding the next step</li>}
+          {running && <li className="flex items-center gap-2 text-[13px] text-ink-3"><span className="inline-flex gap-1" aria-hidden="true"><i className="size-1.5 animate-pulse rounded-full bg-ink-3" /><i className="size-1.5 animate-pulse rounded-full bg-ink-3 [animation-delay:150ms]" /><i className="size-1.5 animate-pulse rounded-full bg-ink-3 [animation-delay:300ms]" /></span>{workingWords(run, who)}</li>}
         </ol>
       )}
     </div>

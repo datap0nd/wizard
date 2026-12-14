@@ -141,7 +141,7 @@ export function excelFormat(type: string, unit: string | null, values: Cell[]): 
 
 /** What a copied or downloaded visual says under it: where its values came from and their data label. */
 export function sourceLine(visual: Visual, mode: DataMode | null | undefined, names: string[] = []): string {
-  const from = visual.from ? visual.from : visual.evidence_ids.length ? `Prepared by Gemini in Wizard from ${visual.evidence_ids.join(', ')}` : 'Prepared by Gemini in Wizard; no cited evidence';
+  const from = visual.from ? visual.from : visual.evidence_ids.length ? `Prepared by Wizard from ${visual.evidence_ids.join(', ')}` : 'Prepared by Wizard; no cited evidence';
   const label = mode ? (mode === 'SYNTHETIC' ? 'SYNTHETIC test data, not corporate figures' : DATA_MODE_TEXT[mode]?.label) : null;
   return [`${from}${names.length ? ` (${names.join('; ')})` : ''}`, label, visual.note].filter(Boolean).join(' · ');
 }

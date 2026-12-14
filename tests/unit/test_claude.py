@@ -287,3 +287,54 @@ def test_a_new_chat_is_named_in_one_small_request(tmp_path):
     title = asyncio.run(runtime.title(request.user_home, "u-ceo", "run_1", "Which market gave the best return?"))
     assert title == "Egypt marketing return, Q3"
     assert fake.requests[0]["output_config"] == {"effort": "low"} and "tools" not in fake.requests[0]
+
+
+# What each step used (the usage guard), and the two tool-less requests of an Eco run -------------------------------------
+def test_every_step_reports_what_it_used_with_cached_input_counted_once(tmp_path):
+    fake = FakeAnthropic([stream([CALL], "tool_use"), stream([{"type": "text", "text": "EG spent $1.5M [E1]."}])])
+    runtime, request, _ = make(tmp_path, fake)
+    used = [payload for kind, payload in run(runtime, request, Bridge()) if kind == "model_usage"]
+    # Anthropic reports cached input beside input; Wizard's count is everything read, and how much of it was cached.
+    assert used == [{"provider": "claude", "model": "claude-opus-5-5", "input": 150, "cached": 50, "output": 20}] * 2
+
+
+def think(runtime: ClaudeRuntime, request: AgentRequest, **how) -> tuple[str, list[tuple[str, dict]]]:
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    text = asyncio.run(runtime.think(request, "You plan.", "The request and the tools.", emit, lambda: False, **how))
+    return text, events
+
+
+def test_a_plan_is_one_request_without_tools_under_the_persons_own_key(tmp_path):
+    fake = FakeAnthropic([stream([THOUGHT, {"type": "text", "text": "Read NERP first."}])])
+    runtime, request, _ = make(tmp_path, fake)
+    text, events = think(runtime, request, part="plan", effort="medium", stream=False)
+    assert text == "Read NERP first."
+    body = fake.requests[0]
+    assert body["system"] == "You plan." and "tools" not in body and "tool_choice" not in body
+    assert body["output_config"] == {"effort": "medium"} and body["thinking"] == {"type": "adaptive"}
+    assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "The request and the tools."}]}]
+    assert fake.headers[-1]["authorization"] == f"Bearer {KEY}"
+    assert [kind for kind, _ in events] == ["model_usage"], "a plan is not streamed to the page as an answer"
+
+
+def test_the_final_answer_streams_and_a_refusal_or_nothing_fails(tmp_path):
+    fake = FakeAnthropic([stream([{"type": "text", "text": "Egypt led [E1]."}])])
+    runtime, request, _ = make(tmp_path, fake)
+    text, events = think(runtime, request, part="answer")
+    assert text == "Egypt led [E1]." and ("text_delta", {"text": "Egypt led [E1].", "delta": True}) in events
+    assert fake.requests[0]["output_config"] == {"effort": runtime.effort}
+
+    for turn, code in ((stream([], "refusal", stop_details={"type": "refusal", "category": "cyber"}), "model_refused"),
+                       (stream([THOUGHT]), "empty_answer")):
+        runtime, request, _ = make(tmp_path, FakeAnthropic([turn]))
+        with pytest.raises(AgentFailure) as failed:
+            think(runtime, request, part="answer")
+        assert failed.value.code == code and "the answer" in failed.value.message
+
+    runtime, request, _ = make(tmp_path, FakeAnthropic([stream([{"type": "text", "text": "Egypt led, and"}], "max_tokens")]))
+    text, events = think(runtime, request, part="answer")
+    assert text == "Egypt led, and" and events[-1] == ("warning", {"message": "Claude's answer reached its length limit and stops there."})

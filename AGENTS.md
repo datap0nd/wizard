@@ -33,6 +33,12 @@ around a precomputed result is withdrawn. Its credential, entitlement, DLP and h
   tools alone and offered only to the person at their own PC: never build a Claude plan sign-in into Wizard, take or
   store a Claude plan token, or imitate Claude Code
   ([decision](docs/decisions/2026-12-11-claude-code-and-account-models.md)).
+- Count every model step (each runtime's `model_usage` event), and keep the usage guard a budget: it stops a run's
+  data gathering through the tool gate, or does not start a run, and never chooses a tool or a route for the model.
+  Eco is the person's own switch: their ChatGPT or Claude writes a plan and the final answer with no tools, and Gemini
+  runs the ordinary loop under their own Google sign-in. The plan is guidance in Gemini's prompt, never code that
+  orders tools; both sign-ins are required, and the page names the model at every step
+  ([decision](docs/decisions/2026-12-14-model-picker-eco-and-usage-guard.md)).
 - Keep company content (knowledge notes, report catalogs) in the owner's private enterprise GitHub repository, which the
   desktop app reads with a read-only token, or in a local `content\` folder. The repository is the master copy of the
   notes, and a task run is their only writer (below; [decision](docs/decisions/2026-11-02-tasks-only-writer.md)): there

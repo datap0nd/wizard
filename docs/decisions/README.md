@@ -53,3 +53,5 @@ Evidence**. A decision that changes repository rules also updates [AGENTS.md](..
 - [2026-11-16 The dashboards are read from the company GitHub, and mapped from scratch](2026-11-16-dashboards-on-github.md)
 - [2026-11-19 Developer mode: Tasks and the other developer settings behind a PIN](2026-11-19-developer-mode.md)
 - [2026-12-11 Sign in with ChatGPT and with Claude; each person chooses their model](2026-12-11-chatgpt-and-claude-sign-ins.md)
+- [2026-12-11 Claude answers through the person's own Claude Code; ChatGPT lists the account's own models](2026-12-11-claude-code-and-account-models.md)
+- [2026-12-14 The model beside the question box; Eco; a usage guard for ChatGPT and Claude](2026-12-14-model-picker-eco-and-usage-guard.md)

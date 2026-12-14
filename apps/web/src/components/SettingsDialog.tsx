@@ -259,7 +259,7 @@ export function SettingsDialog({open, onClose, onSaved, boot, onAccount, setup: 
           )}
           {view && developer && (
             <Section id="tasks" title="Tasks" onToggle={setTasksOpen}
-              about="Work the Wizard team prepared for Gemini. Run one: it works in a conversation of its own and saves what it produces to the knowledge base.">
+              about="Work the Wizard team prepared for Wizard’s model. Run one: it works in a conversation of its own and saves what it produces to the knowledge base.">
               <TasksPanel active={tasksOpen} />
             </Section>
           )}

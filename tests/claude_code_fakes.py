@@ -17,10 +17,10 @@ from typing import Any
 DUMMY_KEY = "sk-ant-dummy-not-a-real-key"
 
 
-def sse(blocks: list[dict[str, Any]], stop_reason: str) -> bytes:
+def sse(blocks: list[dict[str, Any]], stop_reason: str, input_tokens: int = 100) -> bytes:
     events: list[dict[str, Any]] = [{"type": "message_start", "message": {
         "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [],
-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 100, "output_tokens": 1}}}]
+        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": input_tokens, "output_tokens": 1}}}]
     for index, block in enumerate(blocks):
         if block["type"] == "text":
             events += [{"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
@@ -38,9 +38,10 @@ def sse(blocks: list[dict[str, Any]], stop_reason: str) -> bytes:
 
 class ScriptedMessages:
     """Answers each streamed /v1/messages request with the next scripted turn: a list of blocks, or (status, error type,
-    message) for a refusal. Requests are kept (body and headers) for the test to read."""
+    message) for a refusal. Requests are kept (body and headers) for the test to read. `input_tokens`: what each turn
+    says it read (a large number makes the program count a large cost)."""
 
-    def __init__(self, turns: list[Any]):
+    def __init__(self, turns: list[Any], input_tokens: int = 100):
         self.turns, self.requests, self.headers = list(turns), [], []
         fake = self
 
@@ -77,7 +78,7 @@ class ScriptedMessages:
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
-                self.wfile.write(sse(turn, stop))
+                self.wfile.write(sse(turn, stop, input_tokens))
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -117,8 +118,9 @@ with open(os.environ["STUB_PLAN"] + ".seen", "w", encoding="utf-8") as seen:
                "env": sorted(k for k in os.environ if k.startswith(("ANTHROPIC", "CLAUDE", "WIZARD")))}, seen)
 mode = plan.get("mode", "ok")
 tools, server = [], None
-if mode not in ("nomcp", "auth"):
-    config = json.loads(open(value("--mcp-config"), encoding="utf-8").read())["mcpServers"]["wizard"]
+servers = json.loads(open(value("--mcp-config"), encoding="utf-8").read())["mcpServers"]
+if mode not in ("nomcp", "auth") and "wizard" in servers:  # none is configured for a step without tools
+    config = servers["wizard"]
     env = dict(os.environ)
     for key, text in config.get("env", {}).items():
         env[key] = os.environ.get(text[2:-1], "") if text.startswith("${") else text
@@ -135,7 +137,9 @@ if mode not in ("nomcp", "auth"):
 if mode == "foreign":
     tools.append("Bash")
 out({"type": "system", "subtype": "init", "session_id": "sess-1", "model": plan.get("model", "claude-opus-5-5"), "tools": tools,
-     "mcp_servers": [{"name": "wizard", "status": "failed" if mode == "nomcp" else "connected"}]})
+     "mcp_servers": [{"name": "wizard", "status": "failed" if mode == "nomcp" else "connected"}] if "wizard" in servers else []})
+if plan.get("overage"):
+    out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": True}})
 if mode in ("auth", "busy"):
     error = "authentication_failed" if mode == "auth" else "overloaded"
     out({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 10,
@@ -154,12 +158,17 @@ for index, call in enumerate(plan.get("calls", [])):
     out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use["id"],
                                                   "content": result["content"], "is_error": result.get("isError", False)}]}})
 answer = plan.get("answer", "Done.")
+for step in plan.get("requests", []):  # each request to Anthropic, as --include-partial-messages streams its usage
+    out({"type": "stream_event", "event": {"type": "message_start", "message": {"usage": {
+        k: v for k, v in step.items() if k != "output_tokens"}}}})
+    out({"type": "stream_event", "event": {"type": "message_delta", "delta": {}, "usage": {"output_tokens": step["output_tokens"]}}})
+    out({"type": "stream_event", "event": {"type": "message_stop"}})
 if plan.get("partials", True):
     for piece in (answer[: len(answer) // 2], answer[len(answer) // 2:]):
         out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": piece}}})
 out({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}})
 out({"type": "result", "subtype": "success", "is_error": False, "result": answer, "num_turns": 1,
-     "usage": {"input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 20}})
+     "usage": {"input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 20}, **plan.get("result", {})})
 if server:
     server.stdin.close()
     server.wait(10)

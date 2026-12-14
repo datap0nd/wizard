@@ -132,6 +132,11 @@ FIELDS = [
     Field("WIZARD_CLAUDE_MODELS", "Claude API models", "gemini", "The models Account offers with an Anthropic API key, "
           "separated by commas; the first is the default.",
           "claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2"),
+    Field("WIZARD_USAGE_GUARD", "Usage guard", "gemini", "How much of a ChatGPT or Claude plan one answer, and one "
+          "day's answers, may use before Wizard stops the gathering and has the answer written, for people who have not "
+          "chosen themselves (the model menu beside the question box). Careful: about 400k weighted tokens an answer and "
+          "3M a day; Standard: 1M and 8M; Generous: 3M and 30M. Gemini is not counted.", "standard",
+          ("careful", "standard", "generous", "off"), ("Careful", "Standard", "Generous", "Off")),
     Field("WIZARD_RUN_TIMEOUT_S", "Time limit per run", "runs", f"Up to {MAX_RUN_TIMEOUT_S // 60} minutes "
           f"({MAX_RUN_TIMEOUT_S // 3600} hours). In its last minutes Gemini stops gathering data and writes its answer "
           "with what it has.", "30", low=1, high=MAX_RUN_TIMEOUT_S // 60, scale=60, unit="minutes"),

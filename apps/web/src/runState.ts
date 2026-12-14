@@ -11,7 +11,8 @@ export function steerLabel(steer: Steer): string {
 export const TERMINAL = new Set(['run_finished', 'run_failed']);
 
 export function emptyRun(id: string, conversationId: string, question: string, kind: RunKind = 'ask'): RunView {
-  return {id, conversationId, kind, question, status: 'queued', runtime: 'replay', runtimeLabel: '', model: '', timeline: [],
+  return {id, conversationId, kind, question, status: 'queued', runtime: 'replay', runtimeLabel: '', model: '', modelName: null,
+    eco: null, turn: null, writtenBy: null, usage: {}, timeline: [],
     streamText: '', answer: null, visuals: [], evidence: [], check: null, checkStatus: 'NOT_CHECKED', checkSummary: null,
     dataMode: null, reportId: null, error: null, warnings: [], lastSeq: 0, attachments: [], schedules: [],
     systems: null, steers: [], systemRequests: [], questions: [], storylines: [], decks: [], output: 'analysis', signIn: null,
@@ -26,7 +27,20 @@ export function applyEvent(run: RunView, event: RunEvent): RunView {
   const next: RunView = {...run, lastSeq: event.seq};
   switch (event.type) {
     case 'run_started':
-      return {...next, status: 'running', runtime: p.runtime, runtimeLabel: p.runtime_label, model: p.model, startedAt: event.ts};
+      return {...next, status: 'running', runtime: p.runtime, runtimeLabel: p.runtime_label, model: p.model, startedAt: event.ts,
+        modelName: p.name ? String(p.name) : next.modelName, eco: p.eco && typeof p.eco === 'object' ? p.eco : null};
+    case 'model_turn':
+      return {...next, turn: {phase: p.phase, by: String(p.by ?? ''), model: p.model, alone: !!p.alone}};
+    case 'model_usage': {
+      const provider = String(p.provider ?? 'gemini');
+      const kept = next.usage[provider] ?? {input: 0, cached: 0, output: 0, units: 0, steps: 0};
+      const cost = typeof p.cost_usd === 'number' ? (kept.cost_usd ?? 0) + p.cost_usd : kept.cost_usd;
+      return {...next, usage: {...next.usage, [provider]: {...kept, input: kept.input + Number(p.input ?? 0), cached: kept.cached + Number(p.cached ?? 0),
+        output: kept.output + Number(p.output ?? 0), steps: kept.steps + (Number(p.input ?? 0) || Number(p.output ?? 0) ? 1 : 0), units: Number(p.units ?? kept.units), model: p.model ?? kept.model,
+        budget: p.budget ?? kept.budget, ...(cost !== undefined ? {cost_usd: cost} : {})}}};
+    }
+    case 'eco_answer_failed':
+      return {...next, streamText: ''};
     case 'agent_session':
       return {...next, model: p.model ?? next.model};
     case 'status':
@@ -34,7 +48,9 @@ export function applyEvent(run: RunView, event: RunEvent): RunView {
     case 'text_delta':
       return {...next, streamText: next.streamText + String(p.text ?? '')};
     case 'note':
-      return {...next, streamText: '', timeline: [...next.timeline, {key: `n${event.seq}`, kind: 'note', label: String(p.text)}]};
+      // A plan arrives while nothing is being written; findings and ordinary notes take what was streamed so far.
+      return {...next, streamText: p.role === 'plan' ? next.streamText : '', timeline: [...next.timeline, {key: `n${event.seq}`, kind: 'note',
+        label: String(p.text), ...(p.role ? {role: p.role, by: p.by ? String(p.by) : undefined} : {})}]};
     case 'tool_started': {
       const item: TimelineItem = {key: String(p.call_id), kind: 'tool', label: String(p.label), state: 'running', name: p.name,
         category: p.category, at: event.ts, args: p.arguments && typeof p.arguments === 'object' ? p.arguments : undefined};
@@ -81,11 +97,14 @@ export function applyEvent(run: RunView, event: RunEvent): RunView {
     case 'diagnostic':
       return {...next, diagnostics: [...next.diagnostics, p as Record<string, unknown>]};
     case 'run_finished':
-      return {...next, status: 'succeeded', streamText: '', answer: String(p.answer ?? ''), reportId: p.report_id, dataMode: p.data_mode,
+      return {...next, status: 'succeeded', streamText: '', turn: null, answer: String(p.answer ?? ''), reportId: p.report_id, dataMode: p.data_mode,
         checkStatus: p.check_status ?? 'NOT_CHECKED', checkSummary: p.check_summary ?? null,
-        warnings: Array.from(new Set([...next.warnings, ...(p.warnings ?? [])])), finishedAt: event.ts};
+        warnings: Array.from(new Set([...next.warnings, ...(p.warnings ?? [])])), finishedAt: event.ts,
+        writtenBy: p.written_by ? String(p.written_by) : next.writtenBy,
+        // The run's own totals: a run opened again later has no model_usage events to add up.
+        usage: p.usage && typeof p.usage === 'object' && Object.keys(p.usage).length ? p.usage : next.usage};
     case 'run_failed':
-      return {...next, status: p.status === 'cancelled' ? 'cancelled' : 'failed',
+      return {...next, status: p.status === 'cancelled' ? 'cancelled' : 'failed', turn: null,
         error: {code: String(p.code), message: String(p.message), details: p.details && typeof p.details === 'object' ? p.details : undefined},
         finishedAt: event.ts, timeline: next.timeline.map(item => item.state === 'running' && item.kind === 'tool' ? {...item, state: 'error', summary: 'Stopped'} : item)};
     default:
