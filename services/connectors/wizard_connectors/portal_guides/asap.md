@@ -28,8 +28,49 @@ What Metronome learned driving ASAP (data_governance `app/flow_worker.py`, `app/
   depth)` reads one folder. Replies come as `{errorCode, data}` where `data` may be a JSON string, a list of children
   or a node; children are under `children` or `child`; names carry an ordering prefix like `03.` that the helper strips.
   Some builds need `depth=2` to show the root's children (the helper retries).
-- Metronome uses the menu only for names and paths; it still opens reports by clicking the labels. A report's menu
-  `id` is not known to open it directly: find the request the shell makes when you click it (`requests`).
+- Metronome uses the menu only for names and paths; it still opens reports by clicking the labels. A menu entry's
+  `id` is often a **shortcut**, not the report it opens: `await W.mstr.resolve(id)` says what it is and what it opens
+  (below). Never run a menu id as a report id without resolving it.
+
+## The reporting application is Wizard's to start, not the script's
+
+- Signed in to ASAP is not the same as its reporting application being ready: `_COMMON_INFO` and `_SESSION` exist only
+  on the start page, appear a moment after it loads, and are gone on any other page (a `request` step, another
+  portal's read and an error page all leave the browser elsewhere). **Wizard checks this before your first step and
+  puts it right**: it opens the start page when the application is not on the page, waits for it, checks its session
+  with one light read, and gets a new session when it expired. A read that still fails because the application was not
+  ready is recovered once and run again by Wizard; the result's `recovered` and `execution.recovery` say so.
+- So a script needs no session check of its own. Where one helps (after its own navigation), `await W.mstr.ready()`
+  waits for the application and its session and throws a coded failure Wizard acts on; `W.mstr.state()` says what the
+  page holds (`stage`: landing, report, signed_out, sign_in, loading, elsewhere) without a request.
+- A failure that says the reporting application or session was **not ready** (`APPLICATION_NOT_READY`,
+  `REPORTING_SESSION_UNAVAILABLE`) is not a sign-in problem and not a reason to leave ASAP: do not ask the person to
+  sign in, and do not answer from another source in its place. Send the read once more; if it fails the same way,
+  say that ASAP's reporting application did not start.
+
+## Reports, dossiers and prompts in one layer (MicroStrategy's REST API)
+
+Where the portal serves MicroStrategy's REST API (`await W.mstr.rest.base()` finds it, or fails with
+`UNSUPPORTED_OPERATION`; then use the screen or the report's own data request, as below), these do the whole workflow
+in the person's session. The API's token stays inside the helpers. Proved on a simulated server only: on live ASAP,
+treat the first read of each kind as exploration and check its rows against the screen.
+
+- `await W.mstr.resolve(id)` → `{id, name, kind, project}`: kind is report, dossier, document, folder or shortcut
+  resolved to its target (`via.shortcut` keeps the menu id). The id to run is the target's.
+- `await W.mstr.inspect(target)` → what it is, its attributes and metrics or its visualizations, and its prompts. This
+  describes the report: it is not its data.
+- `await W.mstr.prompts(target)` → each prompt's `name`, `key`, `type`, `required`, `has_default`, `default`.
+  `await W.mstr.values(target, prompt)` → the values a prompt offers. Take filter values from there, never from memory.
+- `await W.mstr.read(target, {answers: {"Week": ["202649"]}, visualization, limit})` runs it and returns the table
+  (`{columns, rows, total_rows, paging, report, instance, answered}`): answers by a prompt's name or key; a prompt
+  without an answer takes its default; a required prompt without either fails with `MISSING_PARAMETERS` naming it; an
+  answer for a prompt the target does not have fails with `INVALID_PARAMETERS` (a filter is never dropped silently). A
+  dossier needs `visualization` (its key or name) when it has more than one grid: `W.mstr.visualizations(target)`.
+- A report that is **still running** when the time is up returns `{status: "pending", instance}`. Call
+  `W.mstr.read(target, {instance})` with that instance: never start the report a second time.
+- `paging.complete: false` means you hold part of the rows (`limit`): say so, or read with a higher `limit`.
+- Metadata (the menu, a resolved target, a prompt list) is kept for this browser tab for a few minutes; rows never
+  are. `{fresh: true}` on `W.mstr.menu` reads it again.
 
 ## Prompts and RUN
 
@@ -68,8 +109,8 @@ What Metronome learned driving ASAP (data_governance `app/flow_worker.py`, `app/
      `YYYYWW`).
 - Exported CSVs start with the report title and filter details, separated by blank lines: the data is the last
   rectangular block. Multi-week Excel views can have a two-level header ending in `Metrics`.
-- If the shell also serves MicroStrategy's REST API (try `GET /MicroStrategyLibrary/api/status`), it may answer report
-  requests directly; Metronome never used it, so treat it as unverified.
+- If the shell also serves MicroStrategy's REST API, `W.mstr.read` (above) answers report requests directly; Metronome
+  never used it, so check the first read of a report against its screen before you rely on it.
 - MicroStrategy Web's own task and event URLs (`{web_base}/taskProc?taskId=reportExecute...`,
   `.../servlet/mstrWeb?evt=...`) are allowed like any other read: if the requests after RUN show one, map it and send
   it again with a `request` step or `W.replay`.

@@ -56,7 +56,12 @@ requests (MicroStrategy menu and report requests, Nexacro SSV transactions, Supe
 screens, and keeps scripts that worked with `portal_save_script` (a candidate until a run of it returned rows, then a
 version in the portal's shared map). Each mapped report has a maturity derived from evidence, each read says what it
 came to (`retrieval`), and `wizard_mapping_health` reports coverage per platform
-([decision](decisions/2026-12-14-mapping-maturity-and-recovery.md)). Writes, other hosts and forbidden clicks are refused
+([decision](decisions/2026-12-14-mapping-maturity-and-recovery.md)). Signed in is not ready: before a read Wizard makes
+the portal's reporting application ready itself (ASAP's MicroStrategy session, GSCM's Nexacro client), recovers once a
+read that failed because it was not, and returns one `execution` result per read with a failure code; replies that are
+sign-in pages or errors are never evidence
+([decision](decisions/2026-12-14-reporting-sessions-and-execution-results.md), [live validation](live-validation.md)).
+Writes, other hosts and forbidden clicks are refused
 inside the tool; evidence is `LIVE` / `BROWSER_SESSION`. Configure the addresses in Settings → Portals
 (`WIZARD_PORTAL_ASAP_URL`, `WIZARD_PORTAL_GSCM_URL`, and for the Big Data Portal both `WIZARD_PORTAL_BDP_CATALOG_URL`
 and `WIZARD_PORTAL_BDP_URL`). [Decision](decisions/2026-10-23-portal-browser.md).

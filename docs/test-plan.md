@@ -15,6 +15,8 @@ credentials, a policy-blocked tool, no browser) and fails the run unless allowed
 | Security and adversarial | `tests/security` | Session required; CSRF header and same-origin; forged cookie; security headers; internal API token, active-run and cross-user checks; scope check; injected tool call refused; no secrets in responses; Google account email match and single-use sign-in state; per-user token storage; repository secret scan |
 | Evaluations | `tests/evals/cases.json` (30 draft), `scripts/run_evals.py` | Schema test in CI; live runs produce a review sheet for the owner. Failures go to [eval-log.md](eval-log.md) |
 | Live source parity | `tests/parity` (marker `live`) | BLOCKED until an approved ASAP route, report and signed reference exist |
+| Reporting sessions and execution results | `tests/unit/test_execution_results.py`, `tests/integration/test_reporting_sessions.py` (marker `browser`) | A real Chromium against a simulated ASAP shell, MicroStrategy REST server and Nexacro client: readiness states, recovery and its bounds, shortcuts, prompts, grids, pending, error replies, tool events, fallback and objectives |
+| Reporting sessions, live | `tests/parity/test_live_reporting.py` (marker `live`, `WIZARD_LIVE_REPORTING=asap,gscm`) | Opt-in on a work PC with Wizard closed: [live-validation.md](live-validation.md). BLOCKED elsewhere |
 | Performance, availability, cost | not yet automated | Measure on the pilot host (Step 15/16): p50/p95 time to first event and to full report, concurrency, outages, cost ceiling |
 | Operations and recovery | [operations.md](operations.md) | To be rehearsed on the pilot host |
 | Human UAT | — | Step 16 |

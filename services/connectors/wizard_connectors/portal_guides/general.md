@@ -43,10 +43,23 @@ last page between calls, so you can explore step by step.
    as a candidate too (the result's `candidate`): `portal_save_script(candidate=...)` saves it without sending the
    steps again. `portal_script_sync` says how each script stands against the shared map (missing, stale, conflict).
 6. **Read what the read came to.** A `portal_run` that ran is not a read that returned data: its `retrieval` says
-   `completed`, `partial` (it stopped part-way, or columns are gone), `empty` (it ran and answered no rows), `no_data`,
-   `failed` or `blocked`, with the kind of failure and what to do next. An error says its `kind` and whether the same
-   call may be sent again (`retry_same_call`). Read it before the next call: a call that failed for a reason the same
-   call cannot change is refused when sent again, and the error lists the ways already tried.
+   `completed`, `partial` (it stopped part-way, a reply was an error, pages are missing, or columns are gone), `empty`
+   (it ran and answered no rows), `no_data`, `failed` or `blocked`, with the kind of failure and what to do next. Its
+   `execution` says the same in one line: `status` (SUCCESS, PARTIAL_SUCCESS, EMPTY, METADATA_ONLY, PENDING, FAILED,
+   BLOCKED), whether the call ran (`transport_ok`), whether every step did (`execution_ok`, `failed_step`), whether
+   rows came back (`data_retrieved`), a `failure_code` and what to do `next`. An error says its `kind`, its
+   `failure_code` and whether the same call may be sent again (`retry_same_call`). Read it before the next call: a
+   call that failed for a reason the same call cannot change is refused when sent again, and the error lists the ways
+   already tried.
+   - A reply that is a sign-in page, a refusal, an error envelope or an error page is **never evidence**, whatever its
+     HTTP status: its output says `reply_problem` and carries no evidence id. Do not quote it as data.
+   - A report's definition, prompts or layout is not its data (`METADATA_ONLY`). When a description is what you want
+     (exploring, mapping), say so with `intent: "metadata"`; the default `intent: "data"` expects rows.
+   - A zero in a row is a value. No rows is `EMPTY`: check the filters before concluding there is no data.
+   - Wizard recovers what code can (an application that was not ready, a session that expired, a report still
+     running) within a small budget and says so (`recovered`, `execution.recovery`). What is left is yours: change
+     what the `failure_code` names. Do not leave a platform for another source because of a failure Wizard says is
+     recoverable.
 7. **Each report has a maturity** the map works out from evidence: discovered, identified, inspected, executable,
    verified, stale or blocked. A verified report is never lowered by a save or by a read that failed. In mapping,
    `portal_discover` lists the portal's reports from its own menu and adds the missing ones; `portal_map(todo=true)`
@@ -59,6 +72,9 @@ last page between calls, so you can explore step by step.
 - `W.requests(pattern)`, `W.request(i)`, `W.replay(i, {body | replace | url | headers})`.
 - `W.parse(text)`, `W.parseSSV(text)`, `W.parseXML(text)`: `{parameters, datasets: {name: {columns, rows}}}`.
 - `W.fetchText(url, options)`, `W.fetchJson(url, options)`.
+- `W.fail(code, message)`: stop with a failure Wizard understands (`APPLICATION_NOT_READY`, `MISSING_PARAMETERS`,
+  `FILTER_VALUE_UNAVAILABLE`, `EMPTY_RESULT`...). Throw it instead of returning an error as a value.
+- `await W.cache(key, ms, read)`: metadata kept for this browser tab (a menu, a prompt list). Never rows.
 - `W.nexacro.*` (GSCM), `W.mstr.*` (ASAP), `W.superset.*` (BDP's Superset): see the portal's own section.
 - **Tables are objects, not arrays.** `W.readTable`, `W.nexacro.read`, `readGrid`, `bookmarks` and `menu` return
   `{columns, rows, total_rows}` with `rows` a list of lists: return it as it is, use `.rows.length` for a count, and
@@ -96,6 +112,18 @@ person a yellow bar for that portal alone; tell them to press **Sign in** there,
 close it and ask again. Answer meanwhile with what the other sources read, and say that this portal was not read.
 Never type a password or a code, never fill a sign-in form with your own steps, and do not open a portal only to see
 whether it is signed in.
+
+A portal that is signed in may still not have its reporting application ready (ASAP's MicroStrategy session, GSCM's
+Nexacro client). That is Wizard's to put right, before your steps and after a failure: never ask the person to sign in
+for it.
+
+## When another source answers instead
+
+When a source could not be read and you answer from another, call `wizard_declare_fallback` with what the other source
+covers: `equivalent` (the same population, metric and period), `complementary`, `narrower_population`, `proxy_metric`
+or `incompatible`, and what differs. Only an equivalent source completes the request; anything else is a partial
+answer, and the answer's first sentence says what differs. Never change the population, scope, period, metric or
+business definition that was asked for without saying so.
 
 ## Honesty
 

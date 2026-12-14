@@ -3,7 +3,80 @@
 The single running record the plan asks for: what is implemented, actual test output, operating mode and open
 decisions. Update it with every change that alters behaviour.
 
-## 2026-12-14 (latest) — Portals stay signed in and Wizard signs in by itself; mappings have a maturity; a read says what it came to
+## 2026-12-14 (latest) — Wizard starts a portal's reporting application itself; a read says what it came to in one structure
+
+The owner handed over a second review of a production run: ASAP was signed in, a read failed with "the MicroStrategy
+reporting session is unavailable", Wizard left ASAP after one attempt, answered from a source with another coverage,
+and the tool event said `ok: true`
+([decision](decisions/2026-12-14-reporting-sessions-and-execution-results.md)).
+
+**Root causes found in the code.**
+
+- `_COMMON_INFO` and `_SESSION` exist only on ASAP's start page and appear after it loads; a run went there only when
+  the browser was on no web page. A `request` step, another portal's read or an error page left a signed-in ASAP
+  with no session on the page, and nothing put it back or waited. The sentence the person saw is a saved script's own.
+- `failures.py` read "is not defined" as an invalid target, which is never sent again.
+- `portal_run` returned `ok: true` with `stopped` in its data, and the run's event copied it.
+- Only a `request` step's status was looked at: an error returned by a script, an error envelope with status 200 and
+  an HTML page were kept as evidence (an HTML page was parsed as an empty XML dataset reply).
+
+**What changed.**
+
+- **Readiness** (`portal_readiness.py`, `portal_browser.py`): ten states per person and portal;
+  `ensure_reporting_ready` waits, opens the start page by ordinary navigation, checks the session with one light read
+  of the person's own menu, reuses a session checked within four minutes, renews an expired one from the start page,
+  and never reloads a running Nexacro client. `execute` does it before the first step and waits after each load.
+- **Recovery** (`recovery.py`): a plan per failure code, two attempts and sixty seconds per call, no identical action
+  twice. A read that failed because the application was not ready is put right and run once more, unless a step
+  before the failure already acted on the portal.
+- **Failure codes** (`failures.py`): twenty, from structure first (`W.fail`, `[CODE]`), over the existing kinds.
+- **MicroStrategy execution layer** (`portal_helpers.js`): `W.mstr.ready/state/verify/resolve/inspect/prompts/values/
+  execute/visualizations/read`; a report still running returns its instance and is never started twice.
+  `W.nexacro.state/ready({menu})/waitData`. `W.fail`, `W.cache` (metadata, this tab only).
+- **Execution result** (`execution.py`): `execution` on every `portal_run` result and error (status, transport_ok,
+  execution_ok, data_retrieved, validated, failure_code, retryable, recovery_attempts, completed_steps, failed_step).
+  A tool event's `ok` is false for a read that stopped or failed, with `transport_ok` beside it.
+- **Reply validation** (`validation.py`): sign-in pages, refusals with status 200, error envelopes and error pages are
+  never evidence; pending, metadata and partial pages are told apart; `portal_run(intent="metadata")`.
+- **Script records**: `last_attempt`, `last_success`, `last_validated`, `last_failure`, `failure_category`,
+  `consecutive_failures`; `last_ok` still moves only on rows.
+- **Fallback and objectives** (`run_outcome.py`): `wizard_declare_fallback` (one tool more, 41); only an equivalent
+  source completes the run; a run that made a file says per objective what was met.
+- **Diagnostics**: a `diagnostic` event for a read that was not a plain success or was recovered; the step's summary
+  starts with what the read came to.
+- Guides and the system prompt say all of it; contracts re-exported (`contracts/tool-catalog.json`).
+
+### Verification (this change, in the build container)
+
+```text
+lock             PASS   uv lock --check
+spec             PASS   verify_spec: fixtures, contracts, goldens, transcripts, knowledge and links are consistent
+secrets          PASS   Secret scan clean
+contracts        PASS   Published contracts match the code (re-exported: 1 tool more, portal_run's intent)
+lint             PASS   ruff: All checks passed
+types            PASS   mypy: no issues found in 105 source files
+python-tests     PASS   1065 passed, 4 skipped, 96 deselected
+gemini-cli       PASS   5 passed (real Gemini CLI, offline fake model replies)
+claude-code      PASS   2 passed
+postgres         BLOCKED  no PostgreSQL test server here (CI runs it)
+portal-browser   PASS   63 passed (real Chromium against simulated portals; 17 of them the new reporting-session tests)
+evals-schema     PASS   1 passed
+web-types        PASS   tsc --noEmit
+web-unit         PASS   270 passed (40 files)
+web-dist         PASS   committed web app matches its source (no web source changed)
+web-build        PASS   vite build
+e2e              PASS   32 passed (Playwright's Chromium, CI=1; without CI=1 this container has no Edge and the layer fails to start)
+live-parity      BLOCKED  live ASAP parity and the live reporting check are not configured (WIZARD_PARITY_*, WIZARD_LIVE_REPORTING unset)
+```
+
+**Not verified, and why.** Nothing here ran against the real ASAP, GSCM or their single sign-on. The readiness
+states, the recovery and the MicroStrategy execution layer were proved in a real Chromium against a **simulated**
+ASAP shell, MicroStrategy REST server and Nexacro client written from the published shapes; whether ASAP serves that
+REST API at all is unknown, and a portal that does not answers `UNSUPPORTED_OPERATION` and is read as before. The
+first run on a work PC follows [live-validation.md](live-validation.md): `tests/parity/test_live_reporting.py`
+(opt-in, `WIZARD_LIVE_REPORTING=asap,gscm`, Wizard closed) and the twelve-row checklist.
+
+## 2026-12-14 — Portals stay signed in and Wizard signs in by itself; mappings have a maturity; a read says what it came to
 
 Two owner requests in one change.
 

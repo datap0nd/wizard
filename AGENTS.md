@@ -127,7 +127,12 @@ around a precomputed result is withdrawn. Its credential, entitlement, DLP and h
   verified ([decision](docs/decisions/2026-11-04-proven-maps.md)); a report's maturity (discovered to verified, stale,
   blocked) is derived from that evidence and never written, a save or a failed read never lowers a verified report, a
   saved script reaches the shared map only after a run of it returned rows, and `last_ok` moves only on a read that
-  returned its rows ([decision](docs/decisions/2026-12-14-mapping-maturity-and-recovery.md)); and Wizard publishes
+  returned its rows ([decision](docs/decisions/2026-12-14-mapping-maturity-and-recovery.md)); a portal that is signed
+  in is not yet ready to report, and making its reporting application ready (opening it by ordinary navigation,
+  waiting, one light read, one bounded recovery and re-run) is the application's work, never a saved script's and
+  never a reason to ask for a sign-in; a read that stopped or failed is never an `ok` tool event; a reply that is a
+  sign-in page or an error is never evidence
+  ([decision](docs/decisions/2026-12-14-reporting-sessions-and-execution-results.md)); and Wizard publishes
   it to the knowledge-base repository with the write token the person entered on their own PC. Maps hold metadata only
   (no rows, secrets removed), and a company provisioning file never carries the write token. Tasks (owner decision,
   [docs/decisions/2026-10-31-tasks.md](docs/decisions/2026-10-31-tasks.md)) are instructions in the repository's

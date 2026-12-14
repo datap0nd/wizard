@@ -118,7 +118,12 @@ screen.
   missing `gfn_` function). Stay on the page between calls; `goto` only when off the portal. Wizard does not reload a
   page whose client is running (the goto's result says `kept`); `reload: true` forces it, only for a stuck client.
 - After any page load, start with `await W.nexacro.ready()` before calling the client: a check that only finds
-  `mainframe` is not enough.
+  `mainframe` is not enough. The client is ready before its menu is: `await W.nexacro.ready(ms, {menu: true})` also
+  waits for the menu Dataset to fill, and `W.nexacro.state()` says where it stands (`stage`: loading, starting,
+  menu_loading, busy, ready). Wizard waits for the client itself after a page load and never reloads a running one.
+- A report fills its Dataset a moment after its search: `await W.nexacro.waitData("ds_name", {rows: 1})` waits for
+  the Dataset to exist, the overlay to clear and the rows to arrive, and returns the table. A Dataset that is not
+  there yet is `APPLICATION_NOT_READY`, not an empty result.
 
 ## A report's Configuration (the columns and breakdowns beyond its default view)
 

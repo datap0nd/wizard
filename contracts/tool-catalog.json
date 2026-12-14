@@ -2828,6 +2828,50 @@
       }
     },
     {
+      "name": "wizard_declare_fallback",
+      "description": "After a source the question needed could not be read and you read another one in its place: say how the other source covers what was asked (equivalent, complementary, narrower_population, proxy_metric or incompatible) and what differs. Wizard records your declaration and the run's outcome follows it: only an equivalent source lets the request count as completed; anything else is partly completed, and the person is told what differs. Never call a proxy or a narrower population equivalent, and never change the measure, the population or the period that was asked for without saying so.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instead_of": {
+            "description": "The source that could not be read: asap, gscm, bdp, postgresql, dashboards, nerp (pattern ^[a-z][a-z0-9_-]{1,31}$)",
+            "type": "string"
+          },
+          "used": {
+            "description": "The source you read instead (pattern ^[a-z][a-z0-9_-]{1,31}$)",
+            "type": "string"
+          },
+          "coverage": {
+            "description": "How the source you used covers what was asked. equivalent: the same population, measure, period and grain. complementary: it adds to the question and does not replace the missing data. narrower_population: the same measure for fewer markets, products or customers. proxy_metric: another measure standing in for the one asked. incompatible: it does not answer the question.",
+            "enum": [
+              "equivalent",
+              "complementary",
+              "narrower_population",
+              "proxy_metric",
+              "incompatible"
+            ],
+            "type": "string"
+          },
+          "differs": {
+            "description": "One sentence the person can read: what differs from what was asked (the population, the measure, the period, the grain), or for equivalent, why it is the same data (8-400 characters)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instead_of",
+          "used",
+          "coverage",
+          "differs"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "wizard_mapping_health",
       "description": "How well Wizard knows each platform, from what it recorded itself: per portal (ASAP, GSCM, the Big Data Portal), the database and the knowledge base, the coverage (how many reports or datasets are discovered, identified, inspected, executable, verified, stale or blocked), the last verification, whether it can be reached, how often reads returned rows, how complete the mappings are and which failures are still open with the approaches already tried. Use it to say how far a source can be trusted, and in a task to choose what to map next.",
       "inputSchema": {
@@ -3457,6 +3501,14 @@
             "maximum": 500,
             "minimum": 1,
             "type": "integer"
+          },
+          "intent": {
+            "description": "What this call is for. data (the default): business rows; a call that read only a menu, prompts, a definition or a page's outline then ends METADATA_ONLY, not SUCCESS. metadata: you are inspecting (a menu, a report's prompts, its filter values, a screen); what you inspect is the result, and it is never counted as the data (default \"data\")",
+            "enum": [
+              "data",
+              "metadata"
+            ],
+            "type": "string"
           }
         },
         "required": [

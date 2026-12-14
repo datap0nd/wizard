@@ -91,7 +91,8 @@ BY_CODE = {
     "browser_timeout": TIMEOUT,
     # Part-way.
     "step_failed": INCOMPLETE, "browser_failed": INCOMPLETE, "tool_failed": INCOMPLETE, "result_too_large": INCOMPLETE,
-    "portal_error": INCOMPLETE, "session_renewed": INCOMPLETE,
+    "portal_error": INCOMPLETE, "session_renewed": INCOMPLETE, "reporting_not_ready": INCOMPLETE,
+    "app_not_ready": INCOMPLETE, "execution_pending": INCOMPLETE, "metadata_only": INCOMPLETE,
     # Out of reach.
     "portal_unreachable": UNREACHABLE, "source_unavailable": UNREACHABLE, "browser_unavailable": UNREACHABLE,
     "browser_busy": UNREACHABLE, "metronome_unavailable": UNREACHABLE, "portals_unavailable": UNREACHABLE,
@@ -156,6 +157,9 @@ def kind_of(code: str | None, message: str | None = None) -> str:
     if kind is not None and code not in GENERIC:
         return kind
     text = message or ""
+    said = _said_code(text) or _not_ready(text)
+    if said is not None:
+        return KIND_OF_CODE[said]
     if code in ("query_failed", "source_unavailable", "query_not_checked"):
         for state in SQLSTATE.findall(text):
             if state in BY_SQLSTATE:
@@ -176,3 +180,162 @@ def classify(code: str | None, message: str | None = None) -> Failure:
 def retryable(kind: str) -> bool:
     """The identical call may be sent once more in the same run."""
     return kind not in NEVER_AGAIN
+
+
+# Failure codes -------------------------------------------------------------------------------------------------------
+# Owner request (14 December 2026, docs/decisions/2026-12-14-reporting-sessions-and-execution-results.md): the kinds
+# above say what a retry can change; these codes say what happened, finely enough for a bounded recovery to choose its
+# next step in code (recovery.py) and for the run's record to tell a reporting application that had not started from a
+# sign-in that ended. A code comes from structured information first: a helper's own coded error ([CODE] at the start of
+# its message, W.fail in portal_helpers.js), then the tool's error code, then the words of a page that was not ready,
+# and only then the kind.
+AUTHENTICATION_REQUIRED = "AUTHENTICATION_REQUIRED"
+SESSION_EXPIRED = "SESSION_EXPIRED"
+APPLICATION_NOT_READY = "APPLICATION_NOT_READY"
+REPORTING_SESSION_UNAVAILABLE = "REPORTING_SESSION_UNAVAILABLE"
+ACCESS_DENIED = "ACCESS_DENIED"
+TARGET_NOT_FOUND = "TARGET_NOT_FOUND"
+TARGET_TYPE_MISMATCH = "TARGET_TYPE_MISMATCH"
+MISSING_PARAMETERS_CODE = "MISSING_PARAMETERS"
+INVALID_PARAMETERS = "INVALID_PARAMETERS"
+FILTER_VALUE_UNAVAILABLE = "FILTER_VALUE_UNAVAILABLE"
+REPORT_EXECUTION_PENDING = "REPORT_EXECUTION_PENDING"
+REPORT_EXECUTION_FAILED = "REPORT_EXECUTION_FAILED"
+EMPTY_RESULT = "EMPTY_RESULT"
+METADATA_ONLY = "METADATA_ONLY"
+SCHEMA_CHANGED = "SCHEMA_CHANGED"
+PAGINATION_INCOMPLETE = "PAGINATION_INCOMPLETE"
+TRANSIENT_NETWORK_FAILURE = "TRANSIENT_NETWORK_FAILURE"
+TIMEOUT_CODE = "TIMEOUT"
+UNSUPPORTED_OPERATION = "UNSUPPORTED_OPERATION"
+LIMIT_REACHED = "LIMIT_REACHED"
+UNKNOWN_ERROR = "UNKNOWN_ERROR"
+
+KIND_OF_CODE = {
+    AUTHENTICATION_REQUIRED: AUTHENTICATION, SESSION_EXPIRED: AUTHENTICATION, APPLICATION_NOT_READY: INCOMPLETE,
+    REPORTING_SESSION_UNAVAILABLE: INCOMPLETE, ACCESS_DENIED: AUTHORIZATION, TARGET_NOT_FOUND: INVALID_TARGET,
+    TARGET_TYPE_MISMATCH: INVALID_TARGET, MISSING_PARAMETERS_CODE: MISSING_PARAMETERS, INVALID_PARAMETERS: INVALID_REQUEST,
+    FILTER_VALUE_UNAVAILABLE: INVALID_REQUEST, REPORT_EXECUTION_PENDING: INCOMPLETE, REPORT_EXECUTION_FAILED: INCOMPLETE,
+    EMPTY_RESULT: EMPTY_DATASET, METADATA_ONLY: INCOMPLETE, SCHEMA_CHANGED: SCHEMA_CHANGE,
+    PAGINATION_INCOMPLETE: INCOMPLETE, TRANSIENT_NETWORK_FAILURE: UNREACHABLE, TIMEOUT_CODE: TIMEOUT,
+    UNSUPPORTED_OPERATION: REFUSED, LIMIT_REACHED: BUDGET, UNKNOWN_ERROR: OTHER,
+}
+CODES = tuple(KIND_OF_CODE)
+
+# The code of a kind when nothing finer is known.
+CODE_OF_KIND = {
+    AUTHENTICATION: AUTHENTICATION_REQUIRED, AUTHORIZATION: ACCESS_DENIED, MISSING_PARAMETERS: MISSING_PARAMETERS_CODE,
+    INVALID_TARGET: TARGET_NOT_FOUND, EMPTY_DATASET: EMPTY_RESULT, TIMEOUT: TIMEOUT_CODE, SCHEMA_CHANGE: SCHEMA_CHANGED,
+    INCOMPLETE: REPORT_EXECUTION_FAILED, UNREACHABLE: TRANSIENT_NETWORK_FAILURE, REFUSED: UNSUPPORTED_OPERATION,
+    INVALID_REQUEST: INVALID_PARAMETERS, BUDGET: LIMIT_REACHED, OTHER: UNKNOWN_ERROR,
+}
+# A tool's own error code, where it says more than its kind.
+CODE_OF_TOOL_CODE = {
+    "sign_in_required": AUTHENTICATION_REQUIRED, "signing_in": AUTHENTICATION_REQUIRED,
+    "session_needed": SESSION_EXPIRED, "session_renewed": SESSION_EXPIRED,
+    "reporting_not_ready": REPORTING_SESSION_UNAVAILABLE, "app_not_ready": APPLICATION_NOT_READY,
+    "execution_pending": REPORT_EXECUTION_PENDING, "metadata_only": METADATA_ONLY,
+    "script_not_found": TARGET_NOT_FOUND,
+    "script_params_missing": MISSING_PARAMETERS_CODE, "missing_prompt": MISSING_PARAMETERS_CODE,
+    "invalid_filter": INVALID_PARAMETERS, "result_too_large": PAGINATION_INCOMPLETE,
+    "browser_failed": TRANSIENT_NETWORK_FAILURE, "browser_busy": TRANSIENT_NETWORK_FAILURE,
+    "portal_unreachable": TRANSIENT_NETWORK_FAILURE, "browser_timeout": TIMEOUT_CODE,
+    "empty_dataset": EMPTY_RESULT, "schema_changed": SCHEMA_CHANGED,
+}
+SAID_CODE = re.compile(r"\[([A-Z][A-Z_]{3,40})\]")
+# A page whose reporting application has not started (or is gone): what its scripts and helpers say. Checked before
+# the general words: "_COMMON_INFO is not defined" is not a target that does not exist, and a retry after the
+# application has started does differ.
+REPORTING_NOT_READY = re.compile(
+    r"_COMMON_INFO|_SESSION\b[^.\n]{0,40}is not defined|no ASAP session on this page|"
+    r"report(ing)? (session|application|app|context)[^.\n]{0,60}(unavailable|not (available|ready|initiali[sz]ed|started)|"
+    r"missing|expired|lost)|MicroStrategy[^.\n]{0,60}(unavailable|not (available|ready|initiali[sz]ed))", re.I)
+APP_NOT_READY = re.compile(
+    r"nexacro is not defined|reading 'mainframe'|reading 'getApplication'|getApplication is not a function|"
+    r"client (is|has) not (ready|started|finished starting)|application (is )?not (ready|initiali[sz]ed|started)|"
+    r"frame was detached|execution context was destroyed|still (loading|starting)", re.I)
+
+# Whether the same call may differ after Wizard has done something about the cause (the page brought back, the
+# application waited for). These are what a bounded recovery acts on; everything else goes to Gemini with its advice.
+RECOVERABLE_IN_CODE = frozenset({APPLICATION_NOT_READY, REPORTING_SESSION_UNAVAILABLE, SESSION_EXPIRED,
+                                 REPORT_EXECUTION_PENDING, TRANSIENT_NETWORK_FAILURE})
+
+# What each code calls for next, for Gemini: the semantic part of a recovery stays its decision.
+ADVICE = {
+    AUTHENTICATION_REQUIRED: RECOVERY[AUTHENTICATION],
+    SESSION_EXPIRED: "The sign-in ended during the read. Wizard renews it by itself; when the call says it was renewed, "
+                     "send it once more. Only a renewal that failed needs the person.",
+    APPLICATION_NOT_READY: "The portal's application had not finished starting. Wizard waits for it by itself; when it "
+                           "still was not ready, look at the page once (look) rather than reloading it, then send the "
+                           "read again.",
+    REPORTING_SESSION_UNAVAILABLE: "The portal is signed in and its reporting application was not ready. Wizard already "
+                                   "opened the portal's own start page and waited for it; this is not a sign-in "
+                                   "problem, so do not ask the person to sign in. Send the read once more; when it ends "
+                                   "the same way, say that the portal's reporting application did not start.",
+    ACCESS_DENIED: RECOVERY[AUTHORIZATION],
+    TARGET_NOT_FOUND: "Nothing answers under that id or name. Read the portal's live menu for that branch (the map may "
+                      "be out of date) and resolve the entry to what it opens; do not guess another id.",
+    TARGET_TYPE_MISMATCH: "The id names another kind of object than the call assumed (a menu shortcut, a folder, a "
+                          "document where a report was expected). Resolve it first, then use the call for its kind.",
+    MISSING_PARAMETERS_CODE: "The target needs answers it did not get. Inspect its prompts (which are required, their "
+                             "defaults and their values), then answer every required one.",
+    INVALID_PARAMETERS: "A value was not accepted. Compare it with the values the target offers and correct only a "
+                        "format that is unambiguous (a week written as a date); never change what was asked for.",
+    FILTER_VALUE_UNAVAILABLE: "The filter does not offer that value. Read the values it offers; when the asked one is "
+                              "not there, say so instead of taking a near one.",
+    REPORT_EXECUTION_PENDING: "The report is still running. Ask for the same execution again (its instance) after a "
+                              "moment; do not start it a second time.",
+    REPORT_EXECUTION_FAILED: "The report was run and did not finish. Read the error, check the answers it was given, and "
+                             "try once another way to the same data.",
+    EMPTY_RESULT: RECOVERY[EMPTY_DATASET],
+    METADATA_ONLY: "What came back describes the report (its definition, prompts or layout) and holds no rows. Go on to "
+                   "the read that returns the data.",
+    SCHEMA_CHANGED: RECOVERY[SCHEMA_CHANGE],
+    PAGINATION_INCOMPLETE: "Only part of the rows were read. Read the remaining pages, or aggregate at the source; say "
+                           "how many of how many rows the answer is based on.",
+    TRANSIENT_NETWORK_FAILURE: RECOVERY[UNREACHABLE],
+    TIMEOUT_CODE: RECOVERY[TIMEOUT],
+    UNSUPPORTED_OPERATION: RECOVERY[REFUSED],
+    LIMIT_REACHED: RECOVERY[BUDGET],
+    UNKNOWN_ERROR: RECOVERY[OTHER],
+}
+
+
+def _said_code(text: str) -> str | None:
+    """The code a helper put at the start of its own error ([REPORTING_SESSION_UNAVAILABLE] ...), when it is one."""
+    for found in SAID_CODE.findall(text or ""):
+        if found in KIND_OF_CODE:
+            return str(found)
+    return None
+
+
+def _not_ready(text: str) -> str | None:
+    if REPORTING_NOT_READY.search(text or ""):
+        return REPORTING_SESSION_UNAVAILABLE
+    if APP_NOT_READY.search(text or ""):
+        return APPLICATION_NOT_READY
+    return None
+
+
+def code_of(code: str | None, message: str | None = None, kind: str | None = None) -> str:
+    """The failure code of an error: what a helper said itself, the tool's code, the words of a page that was not
+    ready, then the kind."""
+    text = message or ""
+    said = _said_code(text)
+    if said is not None:
+        return said
+    if code in CODE_OF_TOOL_CODE and code not in GENERIC:
+        return CODE_OF_TOOL_CODE[code]
+    ready = _not_ready(text)
+    if ready is not None:
+        return ready
+    found = kind or kind_of(code, text)
+    if found == AUTHENTICATION and re.search(r"expired|ended|renew", text, re.I):
+        return SESSION_EXPIRED
+    return CODE_OF_KIND.get(found, UNKNOWN_ERROR)
+
+
+def retryable_code(code: str) -> bool:
+    """The identical call may be sent once more without the person doing anything first: its kind allows it, and it is
+    not a sign-in only the person can give."""
+    return code != AUTHENTICATION_REQUIRED and retryable(KIND_OF_CODE.get(code, OTHER))
